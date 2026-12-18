@@ -1,6 +1,6 @@
 const GEMINI_API_KEY = "";
-const WORKER_MODE = "dynamic-expandable-v4-firestore-img";
-const WORKER_BUILD = "2026-12-18";
+const WORKER_MODE = "dynamic-expandable-v4";
+const WORKER_BUILD = "2026-12-19";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -10,7 +10,7 @@ const CONFIG_COLLECTION = "app_config";
 const CONFIG_DOC_ID = "main";
 const SECTIONS_COLLECTION = "sections_data";
 const LEGACY_SECTIONS = new Set(["city_alerts", "blood_requests", "city_reports"]);
-const CORS_HEADERS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization" };
+const CORS_HEADERS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization" };
 const MARKET_PUBLIC_ACTIONS = new Set(["list_market_prices"]);
 const MARKET_ADMIN_ACTIONS = new Set(["admin_list_market_prices", "admin_save_market_price", "admin_delete_market_price", "admin_bulk_market_prices"]);
 const CONFIG_ADMIN_ACTIONS = new Set(["admin_get_config", "admin_save_config", "admin_save_category", "admin_delete_category"]);
@@ -50,7 +50,9 @@ const MODEL_RE = /^gemini-[a-z0-9.-]{2,60}$/i;
 const BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const ALLOWED_IMAGE_TYPES = new Set(["logo", "cover", "image", "product"]);
-const MAX_IMAGE_BASE64_LEN = 5500000;
+const IMAGE_CHUNK_SIZE = 900000;
+const MAX_IMAGE_CHUNKS = 2;
+const MAX_IMAGE_BASE64_LEN = IMAGE_CHUNK_SIZE * MAX_IMAGE_CHUNKS;
 let servicesCache = { timestamp: 0, projectId: "", items: [] };
 let pricesCache = { timestamp: 0, projectId: "", items: [] };
 let sectionsCache = { timestamp: 0, projectId: "", items: [] };
@@ -74,6 +76,7 @@ const getImageProvider = (env) => {
   const secret = String(env.CLOUDINARY_API_SECRET || "").trim();
   if (cloud && key && secret) return "cloudinary_signed";
   if (cloud && preset) return "cloudinary_unsigned";
+  if (getImgbbKey(env)) return "imgbb";
   return "firestore";
 };
 async function sha1Hex(text) {
@@ -115,15 +118,13 @@ function inferCategory(q, cfg) {
   for (const c of cats) {
     if (c.key === "all" || !Array.isArray(c.keywords)) continue;
     for (const kw of c.keywords) {
-      const nk = normalizeAr(kw);
-      const stem = nk.length > 3 && nk.startsWith("ال") ? nk.slice(2) : nk;
+      const nk = normalizeAr(kw), stem = nk.length > 3 && nk.startsWith("ال") ? nk.slice(2) : nk;
       if (nk.length >= 2 && (n.includes(nk) || (stem.length >= 3 && n.includes(stem)))) return c.key;
     }
   }
   const activeKeys = new Set(cats.map((c) => c.key));
   return DEFAULT_CATEGORY_RULES.find(([re, k]) => activeKeys.has(k) && re.test(n))?.[1] || "";
 }
-
 function sanitizeExtra(raw, depth = 0) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || depth > 2) return {};
   const out = {};
@@ -141,35 +142,26 @@ function sanitizeExtra(raw, depth = 0) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "") || "/";
+    const url = new URL(request.url), path = url.pathname.replace(/\/+$/, "") || "/";
     if (path === "/favicon.ico") return new Response(null, { status: 204 });
-    if (request.method === "GET" && path.startsWith("/img/")) {
-      return handleServeImage(path.slice(5), env);
-    }
+    if ((request.method === "GET" || request.method === "HEAD") && path.startsWith("/img/")) return handleServeImage(path.slice(5), env, request, ctx);
     if (path !== "/" && path !== "/api/assistant") return jsonRes({ reply_ar: "المسار غير موجود.", lat: null, lng: null, places: [] }, 404);
     const hasAiKey = Boolean(getAiKey(env)), fbKey = getFbKey(env);
     const requireAuthPublic = Boolean(fbKey) && String(env.REQUIRE_AUTH || "false").toLowerCase() === "true";
     if (request.method === "GET") {
       if (url.searchParams.get("test") === "diag") return handleDiag(env, fbKey, requireAuthPublic);
-      const { cfg } = await loadAppConfig(env, "", false);
-      const ai = getAiModelInfo(env, cfg);
-      const imgProvider = getImageProvider(env);
-      const hasImgbb = Boolean(getImgbbKey(env));
-      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: WORKER_MODE, worker_build: WORKER_BUILD, has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, imgbb_configured: hasImgbb, auth_enforced_public: requireAuthPublic });
+      const { cfg } = await loadAppConfig(env, "", false), ai = getAiModelInfo(env, cfg), imgProvider = getImageProvider(env);
+      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: WORKER_MODE, worker_build: WORKER_BUILD, has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: true, image_provider: imgProvider, imgbb_configured: Boolean(getImgbbKey(env)), auth_enforced_public: requireAuthPublic });
     }
     if (request.method !== "POST") return jsonRes({ reply_ar: "الطريقة غير مدعومة.", lat: null, lng: null, places: [] }, 405);
     const idToken = getBearer(request);
     let body;
     try { body = await request.json(); } catch { return jsonRes({ reply_ar: "صيغة الطلب غير صحيحة.", lat: null, lng: null, places: [] }, 400); }
     const action = String(body?.action || "assistant").trim();
-    // 1) إعدادات وأقسام التطبيق القابلة للتوسيع
     if (CONFIG_ADMIN_ACTIONS.has(action)) return handleConfigAction(action, body, env, idToken);
-    const { cfg } = await loadAppConfig(env, idToken, false);
-    const hasAiModel = Boolean(getAiModelInfo(env, cfg).model);
-    // 2) الحساب وبروفايل النشاط التجاري والمشاركات
+    const { cfg } = await loadAppConfig(env, idToken, false), hasAiModel = Boolean(getAiModelInfo(env, cfg).model);
     if (action === "get_session" || action === "get_my_businesses") {
       const auth = await requireGoogleAuth(env, idToken);
       if (auth.errorResponse) return auth.errorResponse;
@@ -183,11 +175,9 @@ export default {
     if (action === "submit_business") return handleSubmitBusiness(body, env, idToken, cfg);
     if (action === "update_my_business" || action === "resubmit_business" || action === "toggle_open") return handleOwnerMutation(action, body, env, idToken, cfg);
     if (action === "submit_item") return handleSectionAction(action, body, env, idToken, cfg);
-    // 3) إجراءات الإدارة
     if (action === "admin_list_businesses" || action === "admin_review_business" || action === "admin_delete_business") return handleAdminAction(action, body, env, idToken);
     if (MARKET_ADMIN_ACTIONS.has(action)) return handleMarketPricesAction(action, body, env, idToken, cfg);
     if (SECTION_ADMIN_ACTIONS.has(action)) return handleSectionAction(action, body, env, idToken, cfg);
-    // 4) الإجراءات العامة والبحث الذكي
     if (requireAuthPublic) {
       if (!idToken) return jsonRes({ reply_ar: "يلزم تسجيل الدخول أولاً.", lat: null, lng: null, places: [] }, 401);
       if (!(await verifyFirebaseToken(fbKey, idToken))) return jsonRes({ reply_ar: "الجلسة غير صالحة، أعد فتح التطبيق.", lat: null, lng: null, places: [] }, 401);
@@ -226,10 +216,8 @@ export default {
       intents.wantsPrice || /بورص|شكار|شيكار|طن/.test(normQuery) ? loadMarketPrices(env, idToken, { includeInactive: false }, cfg) : Promise.resolve({ items: [] }),
     ]);
     const publicMatched = rankServices(svcRes.items, query, intents, cfg).map(toPublicPlace);
-    const marketPrices = scoreTextItems(mpRes.items, query, stopWords, (x) => `${x.item} ${x.unit} ${x.notes} ${x.category}`, 12, false)
-      .map((x) => ({ item: x.item, price: x.price, price_egp: x.priceValue, unit: x.unit, category: x.category, notes: x.notes }));
-    const sectionItems = scoreTextItems(secRes.items, query, stopWords, (x) => `${x.section} ${x.title} ${x.message} ${x.body} ${x.category} ${(x.tags || []).join(" ")}`, 6, true)
-      .map((x) => ({ id: x.id, section: x.section, title: x.title || x.message, body: x.body, price: x.price, phone: x.phone, address: x.address }));
+    const marketPrices = scoreTextItems(mpRes.items, query, stopWords, (x) => `${x.item} ${x.unit} ${x.notes} ${x.category}`, 12, false).map((x) => ({ item: x.item, price: x.price, price_egp: x.priceValue, unit: x.unit, category: x.category, notes: x.notes }));
+    const sectionItems = scoreTextItems(secRes.items, query, stopWords, (x) => `${x.section} ${x.title} ${x.message} ${x.body} ${x.category} ${(x.tags || []).join(" ")}`, 6, true).map((x) => ({ id: x.id, section: x.section, title: x.title || x.message, body: x.body, price: x.price, phone: x.phone, address: x.address }));
     if (hasAiKey && hasAiModel) {
       const aiReply = await replyWithGemini(env, query, history, publicMatched, intents, svcRes.items.length, marketPrices, sectionItems, cfg);
       if (aiReply) {
@@ -255,91 +243,62 @@ export default {
   },
 };
 
-// ==================== رفع وعرض الصور (Firestore / Cloudinary) ====================
-
+function detectImageMimeFromBase64(b64) {
+  try {
+    const bin = atob(b64.slice(0, 24)), bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return "image/png";
+    if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  } catch { return ""; }
+  return "";
+}
 async function handleUploadImage(body, env, idToken, origin = "") {
   const auth = await requireGoogleAuth(env, idToken);
   if (auth.errorResponse) return auth.errorResponse;
   const provider = getImageProvider(env);
-  if (provider === "none") {
-    return jsonRes({ ok: false, reply_ar: "مخزن الصور غير مُعد بعد في Cloudflare." }, 503);
-  }
   const rawType = String(body?.image_type || body?.imageType || "logo").trim().toLowerCase();
   const imageType = ALLOWED_IMAGE_TYPES.has(rawType) ? rawType : "image";
   const rawB64 = String(body?.image_base64 || body?.imageBase64 || "").trim();
   const dataUriMatch = rawB64.match(/^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
   const cleanB64 = (dataUriMatch ? dataUriMatch[2] : rawB64).replace(/\s+/g, "");
-  const rawMime = String(dataUriMatch ? dataUriMatch[1] : (body?.mime_type || body?.mimeType || "image/jpeg")).trim().toLowerCase();
-  const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
-  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) return jsonRes({ ok: false, reply_ar: "نوع الصورة غير مدعوم. استخدم JPG أو PNG أو WEBP." }, 400);
-  if (!cleanB64 || !/^[A-Za-z0-9+/=]+$/.test(cleanB64)) return jsonRes({ ok: false, reply_ar: "بيانات الصورة غير صالحة." }, 400);
+  if (!cleanB64 || cleanB64.length < 32 || !/^[A-Za-z0-9+/=]+$/.test(cleanB64)) return jsonRes({ ok: false, reply_ar: "بيانات الصورة غير صالحة." }, 400);
+  const mimeType = detectImageMimeFromBase64(cleanB64);
+  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) return jsonRes({ ok: false, reply_ar: "نوع الصورة غير مدعوم. استخدم JPG أو PNG أو WEBP حقيقية." }, 400);
   if (cleanB64.length > MAX_IMAGE_BASE64_LEN) return jsonRes({ ok: false, reply_ar: "حجم الصورة كبير جداً، اختر صورة أصغر." }, 413);
-
   try {
     let uploadedUrl = "";
     if (provider === "cloudinary_signed" || provider === "cloudinary_unsigned") {
-      const cloud = String(env.CLOUDINARY_CLOUD_NAME || "").trim();
-      const form = new FormData();
+      const cloud = String(env.CLOUDINARY_CLOUD_NAME || "").trim(), form = new FormData();
       form.append("file", `data:${mimeType};base64,${cleanB64}`);
       if (provider === "cloudinary_signed") {
-        const key = String(env.CLOUDINARY_API_KEY || "").trim();
-        const secret = String(env.CLOUDINARY_API_SECRET || "").trim();
-        const timestamp = String(Math.floor(Date.now() / 1000));
-        const folder = `shabramant/${imageType}`;
+        const key = String(env.CLOUDINARY_API_KEY || "").trim(), secret = String(env.CLOUDINARY_API_SECRET || "").trim();
+        const timestamp = String(Math.floor(Date.now() / 1000)), folder = `shabramant/${imageType}`;
         const signature = await sha1Hex(`folder=${folder}&timestamp=${timestamp}${secret}`);
-        form.append("api_key", key);
-        form.append("timestamp", timestamp);
-        form.append("folder", folder);
-        form.append("signature", signature);
-      } else {
-        form.append("upload_preset", String(env.CLOUDINARY_UPLOAD_PRESET || "").trim());
-      }
+        form.append("api_key", key); form.append("timestamp", timestamp); form.append("folder", folder); form.append("signature", signature);
+      } else form.append("upload_preset", String(env.CLOUDINARY_UPLOAD_PRESET || "").trim());
       const res = await fetchWithTimeout(`https://api.cloudinary.com/v1_1/${encodeURIComponent(cloud)}/image/upload`, { method: "POST", body: form }, 20000);
-      const raw = await res.text();
-      let data = null;
-      try { data = JSON.parse(raw); } catch { data = null; }
+      const raw = await res.text(); let data = null; try { data = JSON.parse(raw); } catch { data = null; }
       if (!res.ok) return jsonRes({ ok: false, error: data?.error?.message || raw.slice(0, 300), reply_ar: `فشل رفع الصورة إلى Cloudinary: ${data?.error?.message || res.status}` }, 502);
       uploadedUrl = sanitizeHttps(data?.secure_url || data?.url || "");
-    } else if (provider === "firestore") {
+    } else if (provider === "imgbb") {
+      const form = new FormData(); form.append("image", cleanB64);
+      const res = await fetchWithTimeout(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(getImgbbKey(env))}`, { method: "POST", body: form }, 20000);
+      const raw = await res.text(); let data = null; try { data = JSON.parse(raw); } catch { data = null; }
+      if (!res.ok || !data?.success) { const msg = data?.error?.message || raw.slice(0, 300); return jsonRes({ ok: false, error: msg, reply_ar: `فشل رفع الصورة إلى ImgBB: ${msg || res.status}` }, 502); }
+      uploadedUrl = sanitizeHttps(data?.data?.url || data?.data?.display_url || data?.data?.image?.url || "");
+    } else {
       const imgId = `img_${Date.now().toString(36)}_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
-      const projectId = getProjectId(env);
-      const now = new Date().toISOString();
-      const CHUNK = 700000;
-      const chunks = [];
-      for (let i = 0; i < cleanB64.length; i += CHUNK) chunks.push(cleanB64.slice(i, i + CHUNK));
-      const writes = [];
-      if (chunks.length === 1) {
-        writes.push({
-          update: {
-            name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}`,
-            fields: encodeFields({ mimeType, imageType, chunkCount: 0, data: chunks[0], ownerUid: auth.user.uid, createdAt: now }),
-          },
-        });
-      } else {
-        writes.push({
-          update: {
-            name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}`,
-            fields: encodeFields({ mimeType, imageType, chunkCount: chunks.length, ownerUid: auth.user.uid, createdAt: now }),
-          },
-        });
-        for (let i = 0; i < chunks.length; i++) {
-          writes.push({
-            update: {
-              name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}_c${i}`,
-              fields: encodeFields({ data: chunks[i], parentId: imgId, index: i, ownerUid: auth.user.uid, createdAt: now }),
-            },
-          });
-        }
-      }
-      const cRes = await fetchWithTimeout(`${fsBaseUrl(env)}:commit`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.idToken}` },
-        body: JSON.stringify({ writes }),
-      }, 20000);
-      if (!cRes.ok) {
-        const errTxt = parseGoogleError(await cRes.text());
-        return jsonRes({ ok: false, error: errTxt, reply_ar: `فشل حفظ الصورة في Firestore: ${errTxt}` }, cRes.status === 403 ? 403 : 502);
-      }
+      const projectId = getProjectId(env), now = new Date().toISOString(), chunks = [];
+      for (let i = 0; i < cleanB64.length; i += IMAGE_CHUNK_SIZE) chunks.push(cleanB64.slice(i, i + IMAGE_CHUNK_SIZE));
+      if (chunks.length > MAX_IMAGE_CHUNKS) return jsonRes({ ok: false, reply_ar: "حجم الصورة يتجاوز الحد المسموح." }, 413);
+      const writes = chunks.length === 1
+        ? [{ update: { name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}`, fields: encodeFields({ mimeType, imageType, chunkCount: 0, data: chunks[0], ownerUid: auth.user.uid, createdAt: now }) } }]
+        : [
+            { update: { name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}`, fields: encodeFields({ mimeType, imageType, chunkCount: chunks.length, ownerUid: auth.user.uid, createdAt: now }) } },
+            ...chunks.map((c, i) => ({ update: { name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}_c${i}`, fields: encodeFields({ data: c, parentId: imgId, index: i, ownerUid: auth.user.uid, createdAt: now }) } })),
+          ];
+      const cRes = await fetchWithTimeout(`${fsBaseUrl(env)}:commit`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.idToken}` }, body: JSON.stringify({ writes }) }, 20000);
+      if (!cRes.ok) { const errTxt = parseGoogleError(await cRes.text()); return jsonRes({ ok: false, error: errTxt, reply_ar: `فشل حفظ الصورة في Firestore: ${errTxt}` }, cRes.status === 403 ? 403 : 502); }
       uploadedUrl = sanitizeHttps(`${origin}/img/${imgId}`);
     }
     if (!uploadedUrl) return jsonRes({ ok: false, reply_ar: "تم الاتصال بمخزن الصور لكن لم يعُد رابط https صالح." }, 502);
@@ -349,55 +308,45 @@ async function handleUploadImage(body, env, idToken, origin = "") {
     return jsonRes({ ok: false, error: String(err), reply_ar: "حدث خطأ أثناء الاتصال بمخزن الصور، حاول مجدداً." }, 502);
   }
 }
-
-async function handleServeImage(rawId, env) {
+async function handleServeImage(rawId, env, request, ctx) {
   const imgId = String(rawId || "").trim();
   if (!isValidId(imgId)) return new Response("Not found", { status: 404, headers: CORS_HEADERS });
+  const isHead = request?.method === "HEAD";
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const cacheKey = request ? new Request(new URL(`/img/${imgId}`, request.url).toString(), { method: "GET" }) : null;
+  if (cache && cacheKey) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return isHead ? new Response(null, { status: cached.status, headers: cached.headers }) : cached;
+  }
   try {
     const metaRes = await fetchWithTimeout(`${fsBaseUrl(env)}/uploaded_images/${encodeURIComponent(imgId)}`, {}, 8000);
     if (!metaRes.ok) return new Response("Not found", { status: metaRes.status === 404 ? 404 : 502, headers: CORS_HEADERS });
-    const metaJson = await metaRes.json();
-    const f = metaJson?.fields || {};
+    const f = (await metaRes.json())?.fields || {};
+    if (f.parentId?.stringValue) return new Response("Not found", { status: 404, headers: CORS_HEADERS });
     const mimeType = ALLOWED_IMAGE_MIMES.has(f.mimeType?.stringValue) ? f.mimeType.stringValue : "image/jpeg";
-    const chunkCount = Number(f.chunkCount?.integerValue || 0);
+    const chunkCount = Number(f.chunkCount?.integerValue ?? f.chunkCount?.doubleValue ?? 0);
+    if (!Number.isInteger(chunkCount) || chunkCount < 0 || chunkCount > MAX_IMAGE_CHUNKS) return new Response("Invalid image metadata", { status: 422, headers: CORS_HEADERS });
     let fullB64 = "";
-    if (chunkCount <= 1) {
-      fullB64 = String(f.data?.stringValue || "");
-    } else {
-      const parts = await Promise.all(
-        Array.from({ length: chunkCount }, async (_, i) => {
-          const r = await fetchWithTimeout(`${fsBaseUrl(env)}/uploaded_images/${encodeURIComponent(`${imgId}_c${i}`)}`, {}, 8000);
-          if (!r.ok) return "";
-          const j = await r.json();
-          return String(j?.fields?.data?.stringValue || "");
-        })
-      );
+    if (chunkCount <= 1) fullB64 = String(f.data?.stringValue || "");
+    else {
+      const parts = await Promise.all(Array.from({ length: chunkCount }, async (_, i) => {
+        const r = await fetchWithTimeout(`${fsBaseUrl(env)}/uploaded_images/${encodeURIComponent(`${imgId}_c${i}`)}`, {}, 8000);
+        return r.ok ? String((await r.json())?.fields?.data?.stringValue || "") : "";
+      }));
       if (parts.some((p) => !p)) return new Response("Corrupt image", { status: 502, headers: CORS_HEADERS });
       fullB64 = parts.join("");
     }
     if (!fullB64) return new Response("Empty image", { status: 404, headers: CORS_HEADERS });
-    const binStr = atob(fullB64);
-    const bytes = new Uint8Array(binStr.length);
+    const binStr = atob(fullB64), bytes = new Uint8Array(binStr.length);
     for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-    return new Response(bytes, {
-      status: 200,
-      headers: {
-        "Content-Type": mimeType,
-        "Cache-Control": "public, max-age=31536000, immutable",
-        ...CORS_HEADERS,
-      },
-    });
-  } catch {
-    return new Response("Error loading image", { status: 502, headers: CORS_HEADERS });
-  }
+    const headers = { "Content-Type": mimeType, "Content-Length": String(bytes.byteLength), "Cache-Control": "public, max-age=31536000, immutable", ETag: `"${imgId}"`, "X-Content-Type-Options": "nosniff", ...CORS_HEADERS };
+    const response = new Response(bytes, { status: 200, headers });
+    if (cache && cacheKey) { if (ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, response.clone())); else await cache.put(cacheKey, response.clone()); }
+    return isHead ? new Response(null, { status: 200, headers }) : response;
+  } catch { return new Response("Error loading image", { status: 502, headers: CORS_HEADERS }); }
 }
-
 async function handleDiag(env, fbKey, requireAuthPublic) {
-  const aiKey = getAiKey(env);
-  const cfgRes = await loadAppConfig(env, "", true);
-  const cfg = cfgRes.cfg, aiInfo = getAiModelInfo(env, cfg);
-  const imgProvider = getImageProvider(env);
-  const hasImgbbKey = Boolean(getImgbbKey(env));
+  const aiKey = getAiKey(env), cfgRes = await loadAppConfig(env, "", true), cfg = cfgRes.cfg, aiInfo = getAiModelInfo(env, cfg), imgProvider = getImageProvider(env);
   const hasCloudinary = imgProvider === "cloudinary_signed" || imgProvider === "cloudinary_unsigned";
   const [fsDiag, mpDiag, secDiag] = await Promise.all([
     loadApprovedServices(env, "", true, cfg),
@@ -409,8 +358,7 @@ async function handleDiag(env, fbKey, requireAuthPublic) {
   else {
     try {
       const aiRes = await fetchWithTimeout(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiInfo.model)}:generateContent`, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": aiKey }, body: JSON.stringify({ contents: [{ parts: [{ text: "رد بكلمة واحدة: تمام" }] }], generationConfig: { maxOutputTokens: 256 } }) }, 10000);
-      aiStatus = aiRes.status;
-      const aiRaw = await aiRes.text();
+      aiStatus = aiRes.status; const aiRaw = await aiRes.text();
       if (!aiRes.ok) aiError = parseGoogleError(aiRaw);
       else { try { const parts = JSON.parse(aiRaw)?.candidates?.[0]?.content?.parts; aiReplyPreview = Array.isArray(parts) ? parts.filter((p) => p && typeof p.text === "string" && !p.thought).map((p) => p.text).join("").trim().slice(0, 120) || null : null; } catch { aiReplyPreview = aiRaw.slice(0, 120); } }
     } catch (err) { aiStatus = "exception"; aiError = String(err); }
@@ -422,12 +370,10 @@ async function handleDiag(env, fbKey, requireAuthPublic) {
     firestore_http_status: fsDiag.status, approved_services_count: fsDiag.items.length, verified_services_count: fsDiag.items.filter((x) => x.verified).length, firestore_error: fsDiag.error || null, sample_service: fsDiag.items[0]?.name || null,
     market_prices_http_status: mpDiag.status, market_prices_count: mpDiag.items.length, market_prices_error: mpDiag.error || null,
     sections_data_http_status: secDiag.status, sections_data_count: secDiag.items.length, sections_data_error: secDiag.error || null,
-    has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, imgbb_configured: hasImgbbKey, cloudinary_configured: hasCloudinary,
+    has_firebase_web_api_key: Boolean(fbKey), has_image_storage: true, image_provider: imgProvider, imgbb_configured: Boolean(getImgbbKey(env)), cloudinary_configured: hasCloudinary,
     has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
   });
 }
-
-// ==================== الإعدادات والأقسام الديناميكية (app_config/main) ====================
 
 function defaultConfig() {
   return {
@@ -439,15 +385,20 @@ function defaultConfig() {
     emergencyNumbers: [], features: {}, extraStopWords: [], extraPriceKeywords: [], extra: {}, updatedAt: null, updatedBy: "",
   };
 }
+function buildSectionRules(customSections) {
+  const rules = {};
+  for (const s of (Array.isArray(customSections) ? customSections : [])) {
+    if (!s?.key || LEGACY_SECTIONS.has(s.key)) continue;
+    rules[s.key] = { active: s.active !== false, allowUserSubmit: Boolean(s.allowUserSubmit), allowAnonSubmit: Boolean(s.allowAnonSubmit), autoApprove: Boolean(s.autoApprove) };
+  }
+  return rules;
+}
 function sanitizeCatEntry(raw, target, fallbackOrder = 100) {
-  const key = normalizeSlug(raw?.key ?? raw?.id);
-  const label = sanitizeText(raw?.label ?? raw?.name, 80);
+  const key = normalizeSlug(raw?.key ?? raw?.id), label = sanitizeText(raw?.label ?? raw?.name, 80);
   if (!key || !label) return null;
   const sortNum = toFinite(raw?.sortOrder ?? raw?.sort_order);
   const base = { key, label, icon: sanitizeText(raw?.icon, 40), active: raw?.active !== false, sortOrder: sortNum !== null ? Math.round(sortNum) : fallbackOrder };
-  if (target === "sections") {
-    return { ...base, description: sanitizeText(raw?.description, 180), publicRead: raw?.publicRead !== false, allowUserSubmit: Boolean(raw?.allowUserSubmit), allowAnonSubmit: Boolean(raw?.allowAnonSubmit), autoApprove: Boolean(raw?.autoApprove) };
-  }
+  if (target === "sections") return { ...base, description: sanitizeText(raw?.description, 180), publicRead: raw?.publicRead !== false, allowUserSubmit: Boolean(raw?.allowUserSubmit), allowAnonSubmit: Boolean(raw?.allowAnonSubmit), autoApprove: Boolean(raw?.autoApprove) };
   return { ...base, keywords: parseStringList(raw?.keywords, 30, 40) };
 }
 const sanitizeCatList = (arr, target, max = 100) => Array.isArray(arr) ? sortByOrder(arr.slice(0, max).map((e, i) => sanitizeCatEntry(e, target, i * 10)).filter(Boolean).filter((e, i, self) => self.findIndex((x) => x.key === e.key) === i)) : [];
@@ -464,10 +415,8 @@ function parseConfigDoc(doc) {
   if (typeof d.assistantSystemHint === "string") cfg.assistantSystemHint = sanitizeText(d.assistantSystemHint, 600);
   if (typeof d.announcement === "string") cfg.announcement = sanitizeText(d.announcement, 300);
   if (typeof d.strictCategories === "boolean") cfg.strictCategories = d.strictCategories;
-  const lim = toFinite(d.servicesQueryLimit);
-  if (lim !== null) cfg.servicesQueryLimit = Math.min(Math.max(Math.round(lim), 50), 1000);
-  const ttl = toFinite(d.cacheTtlMs);
-  if (ttl !== null) cfg.cacheTtlMs = Math.min(Math.max(Math.round(ttl), 15000), 300000);
+  const lim = toFinite(d.servicesQueryLimit); if (lim !== null) cfg.servicesQueryLimit = Math.min(Math.max(Math.round(lim), 50), 1000);
+  const ttl = toFinite(d.cacheTtlMs); if (ttl !== null) cfg.cacheTtlMs = Math.min(Math.max(Math.round(ttl), 15000), 300000);
   if (Array.isArray(d.serviceCategories)) cfg.serviceCategories = sanitizeCatList(d.serviceCategories, "services", 120);
   if (Array.isArray(d.marketCategories)) cfg.marketCategories = sanitizeCatList(d.marketCategories, "market", 60);
   if (Array.isArray(d.customSections)) cfg.customSections = sanitizeCatList(d.customSections, "sections", 60);
@@ -484,30 +433,17 @@ const toPublicConfig = (c) => ({
   serviceCategories: c.serviceCategories.filter((x) => x.active !== false), marketCategories: c.marketCategories.filter((x) => x.active !== false),
   customSections: c.customSections.filter((x) => x.active !== false && x.publicRead !== false), emergencyNumbers: c.emergencyNumbers, features: c.features, updatedAt: c.updatedAt,
 });
-
 async function loadAppConfig(env, idToken, bypassCache) {
   const projectId = getProjectId(env), now = Date.now();
-  if (!bypassCache && configCache.projectId === projectId && configCache.cfg && now - configCache.timestamp < CONFIG_CACHE_TTL_MS) {
-    return { cfg: configCache.cfg, exists: configCache.exists, status: "cache", error: "" };
-  }
-  const headers = idToken ? { Authorization: `Bearer ${idToken}` } : {};
+  if (!bypassCache && configCache.projectId === projectId && configCache.cfg && now - configCache.timestamp < CONFIG_CACHE_TTL_MS) return { cfg: configCache.cfg, exists: configCache.exists, status: "cache", error: "" };
   try {
-    const res = await fetchWithTimeout(`${fsBaseUrl(env)}/${CONFIG_COLLECTION}/${CONFIG_DOC_ID}`, { headers }, 6000);
-    if (res.status === 404) {
-      const cfg = defaultConfig();
-      configCache = { timestamp: now, projectId, cfg, exists: false };
-      return { cfg, exists: false, status: 404, error: "" };
-    }
-    if (!res.ok) {
-      const raw = await res.text();
-      return { cfg: defaultConfig(), exists: false, status: res.status, error: parseGoogleError(raw) };
-    }
-    const cfg = parseConfigDoc(await res.json());
-    configCache = { timestamp: now, projectId, cfg, exists: true };
+    const res = await fetchWithTimeout(`${fsBaseUrl(env)}/${CONFIG_COLLECTION}/${CONFIG_DOC_ID}`, { headers: idToken ? { Authorization: `Bearer ${idToken}` } : {} }, 6000);
+    if (res.status === 404) { const cfg = defaultConfig(); configCache = { timestamp: now, projectId, cfg, exists: false }; return { cfg, exists: false, status: 404, error: "" }; }
+    if (!res.ok) return { cfg: defaultConfig(), exists: false, status: res.status, error: parseGoogleError(await res.text()) };
+    const cfg = parseConfigDoc(await res.json()); configCache = { timestamp: now, projectId, cfg, exists: true };
     return { cfg, exists: true, status: res.status, error: "" };
   } catch (err) { return { cfg: defaultConfig(), exists: false, status: "exception", error: String(err) }; }
 }
-
 async function handleConfigAction(action, body, env, idToken) {
   const auth = await requireAdmin(env, idToken);
   if (auth.errorResponse) return auth.errorResponse;
@@ -533,10 +469,11 @@ async function handleConfigAction(action, body, env, idToken) {
     if (hasOwn(body, "extraPriceKeywords")) p.extraPriceKeywords = parseStringList(body.extraPriceKeywords, 40, 30);
     if (hasOwn(body, "extra")) p.extra = sanitizeExtra(body.extra);
     if (Object.keys(p).length === 0) return jsonRes({ ok: false, reply_ar: "لا توجد إعدادات جديدة للحفظ." }, 400);
+    p.sectionRules = buildSectionRules(p.customSections || cur.cfg.customSections);
     p.version = (cur.cfg.version || 1) + 1; p.updatedAt = now; p.updatedBy = auth.user.uid;
     const saved = await patchDocFields(env, auth.idToken, CONFIG_COLLECTION, CONFIG_DOC_ID, p, parseConfigDoc, "config patch");
     if (!saved.doc) return jsonRes({ ok: false, error: saved.error, reply_ar: "تعذّر حفظ الإعدادات. تأكد من قواعد Firestore لمجموعة app_config." }, saved.status === 403 ? 403 : 502);
-    invalidateConfigCache(); invalidateCache();
+    invalidateConfigCache(); invalidateCache(); invalidateSectionsCache();
     return jsonRes({ ok: true, isAdmin: true, reply_ar: "تم تحديث إعدادات التطبيق بنجاح.", config: saved.doc });
   }
   const target = String(body?.target || "services").trim();
@@ -547,9 +484,12 @@ async function handleConfigAction(action, body, env, idToken) {
     if (!entry) return jsonRes({ ok: false, reply_ar: "أدخل key إنجليزي صالح (حروف/أرقام/_/-) وlabel عربي." }, 400);
     const idx = list.findIndex((x) => x.key === entry.key);
     if (idx >= 0) list[idx] = entry; else list.push(entry);
-    const saved = await patchDocFields(env, auth.idToken, CONFIG_COLLECTION, CONFIG_DOC_ID, { [field]: sortByOrder(list), version: (cur.cfg.version || 1) + 1, updatedAt: now, updatedBy: auth.user.uid }, parseConfigDoc, "category upsert");
+    const sortedList = sortByOrder(list);
+    const patch = { [field]: sortedList, version: (cur.cfg.version || 1) + 1, updatedAt: now, updatedBy: auth.user.uid };
+    if (field === "customSections") patch.sectionRules = buildSectionRules(sortedList);
+    const saved = await patchDocFields(env, auth.idToken, CONFIG_COLLECTION, CONFIG_DOC_ID, patch, parseConfigDoc, "category upsert");
     if (!saved.doc) return jsonRes({ ok: false, error: saved.error, reply_ar: "تعذّر حفظ القسم." }, saved.status === 403 ? 403 : 502);
-    invalidateConfigCache();
+    invalidateConfigCache(); if (field === "customSections") invalidateSectionsCache();
     return jsonRes({ ok: true, isAdmin: true, target, item: entry, items: saved.doc[field], reply_ar: idx >= 0 ? "تم تحديث القسم بنجاح." : "تمت إضافة القسم الجديد بنجاح." });
   }
   if (action === "admin_delete_category") {
@@ -557,15 +497,15 @@ async function handleConfigAction(action, body, env, idToken) {
     if (!key || (field === "serviceCategories" && key === "all")) return jsonRes({ ok: false, reply_ar: "معرّف القسم غير صالح أو محجوز." }, 400);
     const next = list.filter((x) => x.key !== key);
     if (next.length === list.length) return jsonRes({ ok: false, reply_ar: "القسم غير موجود." }, 404);
-    const saved = await patchDocFields(env, auth.idToken, CONFIG_COLLECTION, CONFIG_DOC_ID, { [field]: next, version: (cur.cfg.version || 1) + 1, updatedAt: now, updatedBy: auth.user.uid }, parseConfigDoc, "category delete");
+    const patch = { [field]: next, version: (cur.cfg.version || 1) + 1, updatedAt: now, updatedBy: auth.user.uid };
+    if (field === "customSections") patch.sectionRules = buildSectionRules(next);
+    const saved = await patchDocFields(env, auth.idToken, CONFIG_COLLECTION, CONFIG_DOC_ID, patch, parseConfigDoc, "category delete");
     if (!saved.doc) return jsonRes({ ok: false, error: saved.error, reply_ar: "تعذّر حذف القسم." }, saved.status === 403 ? 403 : 502);
-    invalidateConfigCache();
+    invalidateConfigCache(); if (field === "customSections") invalidateSectionsCache();
     return jsonRes({ ok: true, isAdmin: true, target, deleted_key: key, items: saved.doc[field], reply_ar: "تم حذف القسم بنجاح." });
   }
   return jsonRes({ ok: false, reply_ar: "إجراء الإعدادات غير معروف." }, 400);
 }
-
-// ==================== إدارة الأنشطة التجارية (services) ====================
 
 async function handleSubmitBusiness(body, env, idToken, cfg) {
   const auth = await requireGoogleAuth(env, idToken);
@@ -585,7 +525,6 @@ async function handleSubmitBusiness(body, env, idToken, cfg) {
   if (!created.doc) return jsonRes({ ok: false, error: created.error, reply_ar: "تعذّر حفظ طلب النشاط. تأكد من صلاحيات Firestore." }, created.status === 403 ? 403 : 502);
   return jsonRes({ ok: true, isAdmin: isAdminUser(env, auth.user), reply_ar: "تم تسجيل نشاطك التجاري بنجاح وإرساله للإدارة للمراجعة والتوثيق.", business: toOwnerPlace(created.doc) }, 201);
 }
-
 async function handleOwnerMutation(action, body, env, idToken, cfg) {
   const auth = await requireGoogleAuth(env, idToken);
   if (auth.errorResponse) return auth.errorResponse;
@@ -605,10 +544,7 @@ async function handleOwnerMutation(action, body, env, idToken, cfg) {
     return jsonRes({ ok: true, isAdmin, reply_ar: "تم تعديل البيانات وإعادة إرسال نشاطك للمراجعة والتوثيق.", business: toOwnerPlace(updated.doc) });
   }
   if (!isAdmin && !isOwner) return jsonRes({ ok: false, reply_ar: action === "toggle_open" ? "غير مسموح لك بالتحكم في هذا النشاط." : "غير مسموح لك بتعديل نشاط لا تملكه." }, 403);
-  if (!isAdmin) {
-    const lockError = getOwnerEditLockMessage(found.doc);
-    if (lockError) return jsonRes({ ok: false, locked: true, status: found.doc.status, verified: found.doc.verified, reply_ar: lockError }, 403);
-  }
+  if (!isAdmin) { const lockError = getOwnerEditLockMessage(found.doc); if (lockError) return jsonRes({ ok: false, locked: true, status: found.doc.status, verified: found.doc.verified, reply_ar: lockError }, 403); }
   if (action === "toggle_open") {
     const nextOpen = typeof body?.is_open === "boolean" ? body.is_open : typeof body?.isOpen === "boolean" ? body.isOpen : !found.doc.isOpen;
     const updated = await patchDocFields(env, auth.idToken, "services", serviceId, { isOpen: nextOpen, updatedAt: new Date().toISOString() }, parseServiceDoc, "Firestore patch");
@@ -625,7 +561,6 @@ async function handleOwnerMutation(action, body, env, idToken, cfg) {
   invalidateCache();
   return jsonRes({ ok: true, isAdmin, reply_ar: "تم تحديث بروفايل نشاطك التجاري بنجاح.", business: isAdmin ? toAdminPlace(updated.doc) : toOwnerPlace(updated.doc) });
 }
-
 async function handleAdminAction(action, body, env, idToken) {
   const auth = await requireAdmin(env, idToken);
   if (auth.errorResponse) return auth.errorResponse;
@@ -661,53 +596,33 @@ async function handleAdminAction(action, body, env, idToken) {
   return jsonRes({ ok: true, isAdmin: true, reply_ar: entry[1], business: toAdminPlace(updated.doc) });
 }
 
-// ==================== بورصة وأسعار اليوم (market_prices) ====================
-
 function parsePriceFields(rawPrice, rawUnit) {
-  const rawStr = sanitizeText(rawPrice === null || rawPrice === undefined ? "" : String(rawPrice), 80);
-  const explicitUnit = sanitizeText(rawUnit, 40);
+  const rawStr = sanitizeText(rawPrice === null || rawPrice === undefined ? "" : String(rawPrice), 80), explicitUnit = sanitizeText(rawUnit, 40);
   const m = normalizeDigits(rawStr).match(PRICE_RE);
   if (m && !RANGE_REST_RE.test((m[2] || "").trim())) {
-    const numStr = THOUSANDS_RE.test(m[1]) ? m[1].replace(/,/g, "") : m[1].replace(",", ".");
-    const n = toFinite(numStr);
-    if (n !== null && n >= 0) {
-      const priceValue = Math.round(n * 100) / 100;
-      const unit = explicitUnit || sanitizeText(m[2] || "", 40);
-      return { price: unit ? `${priceValue} ${unit}` : String(priceValue), priceValue, unit };
-    }
+    const n = toFinite(THOUSANDS_RE.test(m[1]) ? m[1].replace(/,/g, "") : m[1].replace(",", "."));
+    if (n !== null && n >= 0) { const priceValue = Math.round(n * 100) / 100, unit = explicitUnit || sanitizeText(m[2] || "", 40); return { price: unit ? `${priceValue} ${unit}` : String(priceValue), priceValue, unit }; }
   }
   return { price: explicitUnit && rawStr && !rawStr.includes(explicitUnit) ? `${rawStr} ${explicitUnit}` : rawStr, priceValue: null, unit: explicitUnit };
 }
 function parseMarketDoc(doc) {
   if (!doc?.fields) return null;
-  const fullName = String(doc.name || "");
-  const d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
-  const item = String(d.item || d.name || "").trim();
-  if (!item) return null;
-  const rawPrice = d.price === null || d.price === undefined ? "" : String(d.price).trim();
-  const explicitUnit = String(d.unit || "").trim();
-  const parsed = parsePriceFields(rawPrice, explicitUnit);
-  const explicitVal = toFinite(d.priceValue), sortOrder = toFinite(d.sortOrder);
+  const fullName = String(doc.name || ""), d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
+  const item = String(d.item || d.name || "").trim(); if (!item) return null;
+  const rawPrice = d.price === null || d.price === undefined ? "" : String(d.price).trim(), explicitUnit = String(d.unit || "").trim();
+  const parsed = parsePriceFields(rawPrice, explicitUnit), explicitVal = toFinite(d.priceValue), sortOrder = toFinite(d.sortOrder);
   return {
-    id: fullName.includes("/") ? fullName.split("/").pop() : "", item, price: rawPrice,
-    priceValue: explicitVal !== null ? explicitVal : parsed.priceValue, unit: explicitUnit || parsed.unit,
+    id: fullName.includes("/") ? fullName.split("/").pop() : "", item, price: rawPrice, priceValue: explicitVal !== null ? explicitVal : parsed.priceValue, unit: explicitUnit || parsed.unit,
     category: normalizeSlug(d.category) || "general", notes: String(d.notes || "").trim(), imageUrl: sanitizeHttps(d.imageUrl || ""),
-    sortOrder: sortOrder !== null ? Math.round(sortOrder) : 100, active: d.active !== false,
-    extra: d.extra && typeof d.extra === "object" && !Array.isArray(d.extra) ? d.extra : {},
+    sortOrder: sortOrder !== null ? Math.round(sortOrder) : 100, active: d.active !== false, extra: d.extra && typeof d.extra === "object" && !Array.isArray(d.extra) ? d.extra : {},
     updatedAt: d.updatedAt || null, updatedBy: String(d.updatedBy || "").trim(),
   };
 }
 function buildMarketDocFields(raw, adminUid, now, cfg) {
-  const item = sanitizeText(raw?.item ?? raw?.name, 100);
-  if (!item) return null;
-  const slug = normalizeSlug(raw?.category);
-  const cat = slug && (!cfg?.strictCategories || cfg.marketCategories.some((c) => c.key === slug)) ? slug : "general";
-  const parsed = parsePriceFields(raw?.price, raw?.unit);
-  const sortRaw = toFinite(raw?.sortOrder ?? raw?.sort_order);
-  const fields = {
-    item, price: parsed.price, priceValue: parsed.priceValue, unit: parsed.unit, category: cat, notes: sanitizeText(raw?.notes, 180),
-    sortOrder: sortRaw !== null ? Math.round(sortRaw) : 100, active: typeof raw?.active === "boolean" ? raw.active : true, updatedAt: now, updatedBy: adminUid,
-  };
+  const item = sanitizeText(raw?.item ?? raw?.name, 100); if (!item) return null;
+  const slug = normalizeSlug(raw?.category), cat = slug && (!cfg?.strictCategories || cfg.marketCategories.some((c) => c.key === slug)) ? slug : "general";
+  const parsed = parsePriceFields(raw?.price, raw?.unit), sortRaw = toFinite(raw?.sortOrder ?? raw?.sort_order);
+  const fields = { item, price: parsed.price, priceValue: parsed.priceValue, unit: parsed.unit, category: cat, notes: sanitizeText(raw?.notes, 180), sortOrder: sortRaw !== null ? Math.round(sortRaw) : 100, active: typeof raw?.active === "boolean" ? raw.active : true, updatedAt: now, updatedBy: adminUid };
   if (hasOwn(raw, "imageUrl") || hasOwn(raw, "image_url")) fields.imageUrl = sanitizeHttps(raw.imageUrl ?? raw.image_url);
   if (hasOwn(raw, "extra")) fields.extra = sanitizeExtra(raw.extra);
   return fields;
@@ -724,14 +639,12 @@ async function loadMarketPrices(env, idToken, opts = {}, cfg = null) {
 }
 async function handleMarketPricesAction(action, body, env, idToken, cfg) {
   if (action === "list_market_prices") {
-    const cat = String(body?.category || "all").trim();
-    const res = await loadMarketPrices(env, idToken, { includeInactive: false }, cfg);
+    const cat = String(body?.category || "all").trim(), res = await loadMarketPrices(env, idToken, { includeInactive: false }, cfg);
     if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل أسعار البورصة حالياً." }, 502);
     const items = cat && cat !== "all" ? res.items.filter((x) => x.category === cat) : res.items;
     return jsonRes({ ok: true, count: items.length, prices: items });
   }
-  const auth = await requireAdmin(env, idToken);
-  if (auth.errorResponse) return auth.errorResponse;
+  const auth = await requireAdmin(env, idToken); if (auth.errorResponse) return auth.errorResponse;
   const now = new Date().toISOString();
   if (action === "admin_list_market_prices") {
     const res = await loadMarketPrices(env, auth.idToken, { bypassCache: true, includeInactive: true }, cfg);
@@ -763,8 +676,7 @@ async function handleMarketPricesAction(action, body, env, idToken, cfg) {
     if (rawItems.length === 0) return jsonRes({ ok: false, reply_ar: "أرسل قائمة أصناف صالحة." }, 400);
     const projectId = getProjectId(env), writes = [];
     for (let i = 0; i < rawItems.length; i++) {
-      const fields = buildMarketDocFields(rawItems[i], auth.user.uid, now, cfg);
-      if (!fields) continue;
+      const fields = buildMarketDocFields(rawItems[i], auth.user.uid, now, cfg); if (!fields) continue;
       const cid = String(rawItems[i]?.price_id || rawItems[i]?.id || "").trim();
       const docId = isValidId(cid) ? cid : `mp_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 6)}`;
       writes.push({ update: { name: `projects/${projectId}/databases/(default)/documents/${MARKET_COLLECTION}/${docId}`, fields: encodeFields(fields) }, updateMask: { fieldPaths: Object.keys(fields) } });
@@ -774,16 +686,11 @@ async function handleMarketPricesAction(action, body, env, idToken, cfg) {
   return jsonRes({ ok: false, reply_ar: "إجراء الأسعار غير معروف." }, 400);
 }
 
-// ==================== أي قسم مستقبلي + التنبيهات والدم والبلاغات ====================
-
 function parseGenericDoc(doc, fallbackSection = "") {
   if (!doc?.fields) return null;
-  const fullName = String(doc.name || "");
-  const d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
-  const lat = toCoord(d.lat, -90, 90), lng = toCoord(d.lng, -180, 180);
-  const okCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
-  const parsedP = parsePriceFields(d.price, d.unit);
-  const sortNum = toFinite(d.sortOrder);
+  const fullName = String(doc.name || ""), d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
+  const lat = toCoord(d.lat, -90, 90), lng = toCoord(d.lng, -180, 180), okCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
+  const parsedP = parsePriceFields(d.price, d.unit), sortNum = toFinite(d.sortOrder);
   return {
     id: fullName.includes("/") ? fullName.split("/").pop() : "", section: normalizeSlug(d.section) || fallbackSection,
     title: String(d.title || d.name || d.item || "").trim(), message: String(d.message || "").trim(),
@@ -824,26 +731,25 @@ async function loadPublicSectionsData(env, idToken, cfg, bypassCache) {
   if (!bypassCache && sectionsCache.projectId === projectId && now - sectionsCache.timestamp < ttl) return { items: sectionsCache.items, status: "cache", error: "" };
   const res = await runCollectionQuery(env, idToken, SECTIONS_COLLECTION, "status", "approved", 300, (d) => parseGenericDoc(d, ""));
   if (res.error) return res;
-  const active = res.items.filter((x) => x.active && !isExpired(x.expiresAt));
+  const privateSecs = new Set((cfg?.customSections || []).filter((s) => s.publicRead === false).map((s) => s.key));
+  const active = res.items.filter((x) => x.active && !isExpired(x.expiresAt) && !privateSecs.has(x.section));
   sectionsCache = { timestamp: now, projectId, items: active };
   return { items: active, status: res.status, error: "" };
 }
 const sortGeneric = (list) => [...list].sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.sortOrder - b.sortOrder || String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")));
 
 async function handleSectionAction(action, body, env, idToken, cfg) {
-  const rawSec = String(body?.section || "").trim().toLowerCase();
-  const isAll = rawSec === "all";
-  const section = isAll ? "all" : normalizeSlug(rawSec);
+  const rawSec = String(body?.section || "").trim().toLowerCase(), isAll = rawSec === "all", section = isAll ? "all" : normalizeSlug(rawSec);
   if (!section) return jsonRes({ ok: false, reply_ar: "اسم القسم (section) غير صالح." }, 400);
-  const isLegacy = LEGACY_SECTIONS.has(section), targetCol = isLegacy ? section : SECTIONS_COLLECTION;
-  const now = new Date().toISOString();
-
+  const isLegacy = LEGACY_SECTIONS.has(section), targetCol = isLegacy ? section : SECTIONS_COLLECTION, now = new Date().toISOString();
   if (action === "list_items") {
     if (section === "city_reports") return jsonRes({ ok: false, reply_ar: "هذا القسم خاص بالإدارة فقط." }, 403);
+    if (!isLegacy && !isAll) {
+      const secCfg = cfg.customSections.find((s) => s.key === section);
+      if (secCfg && secCfg.publicRead === false) return jsonRes({ ok: false, reply_ar: "هذا القسم خاص بالإدارة فقط." }, 403);
+    }
     const cat = normalizeSlug(body?.category);
-    const res = isLegacy
-      ? await runCollectionQuery(env, idToken, targetCol, null, null, 100, (d) => parseGenericDoc(d, section))
-      : await loadPublicSectionsData(env, idToken, cfg, false);
+    const res = isLegacy ? await runCollectionQuery(env, idToken, targetCol, null, null, 100, (d) => parseGenericDoc(d, section)) : await loadPublicSectionsData(env, idToken, cfg, false);
     if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل بيانات القسم حالياً." }, 502);
     const items = sortGeneric(res.items.filter((x) => (isLegacy || isAll || x.section === section) && x.active && !isExpired(x.expiresAt) && (!cat || cat === "all" || x.category === cat)));
     return jsonRes({ ok: true, section, count: items.length, items });
@@ -853,24 +759,19 @@ async function handleSectionAction(action, body, env, idToken, cfg) {
     const secCfg = cfg.customSections.find((s) => s.key === section && s.active !== false);
     const allowAnon = section === "city_reports" || Boolean(secCfg?.allowAnonSubmit);
     if (section !== "city_reports" && !secCfg?.allowUserSubmit) return jsonRes({ ok: false, reply_ar: "الإضافة في هذا القسم مغلقة حالياً." }, 403);
-    const fbKey = getFbKey(env);
-    if (!fbKey) return jsonRes({ ok: false, reply_ar: "إعداد FIREBASE_WEB_API_KEY غير مضاف." }, 503);
+    const fbKey = getFbKey(env); if (!fbKey) return jsonRes({ ok: false, reply_ar: "إعداد FIREBASE_WEB_API_KEY غير مضاف." }, 503);
     const user = idToken ? await verifyFirebaseToken(fbKey, idToken) : null;
     if (!user) return jsonRes({ ok: false, reply_ar: "يلزم تسجيل الدخول أولاً." }, 401);
     if (!allowAnon && !user.isGoogle) return jsonRes({ ok: false, reply_ar: "الإضافة في هذا القسم تتطلب تسجيل الدخول بجوجل." }, 403);
     const fields = buildGenericPatch(body, section, isLegacy, true);
     if (!fields.title && !fields.body && !fields.details && !fields.message && !fields.bloodType) return jsonRes({ ok: false, reply_ar: "أدخل محتوى المشاركة أولاً." }, 400);
-    Object.assign(fields, {
-      status: section === "city_reports" ? "open" : secCfg?.autoApprove ? "approved" : "pending",
-      active: true, pinned: false, sortOrder: 100, ownerUid: user.uid, uid: user.uid, createdAt: now, updatedAt: now,
-    });
+    Object.assign(fields, { status: section === "city_reports" ? "open" : secCfg?.autoApprove ? "approved" : "pending", active: true, pinned: false, sortOrder: 100, ownerUid: user.uid, uid: user.uid, createdAt: now, updatedAt: now });
     const created = await fsDocRequest(`${fsBaseUrl(env)}/${targetCol}`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` }, body: JSON.stringify({ fields: encodeFields(fields) }) }, "section submit", (d) => parseGenericDoc(d, section));
     if (!created.doc) return jsonRes({ ok: false, error: created.error, reply_ar: "تعذّر حفظ المشاركة." }, created.status === 403 ? 403 : 502);
     if (fields.status === "approved") invalidateSectionsCache();
     return jsonRes({ ok: true, reply_ar: fields.status === "approved" ? "تم نشر مشاركتك بنجاح." : "تم استلام مشاركتك بنجاح وسيتم مراجعتها.", item: created.doc }, 201);
   }
-  const auth = await requireAdmin(env, idToken);
-  if (auth.errorResponse) return auth.errorResponse;
+  const auth = await requireAdmin(env, idToken); if (auth.errorResponse) return auth.errorResponse;
   if (action === "admin_list_items") {
     const res = isLegacy || isAll
       ? await runCollectionQuery(env, auth.idToken, targetCol, null, null, 300, (d) => parseGenericDoc(d, isLegacy ? section : ""))
@@ -923,18 +824,14 @@ async function handleSectionAction(action, body, env, idToken, cfg) {
   }
   return jsonRes({ ok: false, reply_ar: "إجراء القسم غير معروف." }, 400);
 }
-
 async function commitBulkWrites(env, idToken, writes, onSuccess, okMsg) {
   if (writes.length === 0) return jsonRes({ ok: false, reply_ar: "لا توجد عناصر صالحة للحفظ." }, 400);
   try {
     const res = await fetchWithTimeout(`${fsBaseUrl(env)}:commit`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` }, body: JSON.stringify({ writes }) }, 10000);
     if (!res.ok) return jsonRes({ ok: false, error: parseGoogleError(await res.text()), reply_ar: "تعذّر الحفظ الجماعي." }, res.status === 403 ? 403 : 502);
-    onSuccess();
-    return jsonRes({ ok: true, isAdmin: true, saved_count: writes.length, reply_ar: okMsg });
+    onSuccess(); return jsonRes({ ok: true, isAdmin: true, saved_count: writes.length, reply_ar: okMsg });
   } catch (err) { return jsonRes({ ok: false, error: String(err), reply_ar: "تعذّر الاتصال بقاعدة البيانات." }, 502); }
 }
-
-// ==================== المصادقة والاستعلامات المشتركة ====================
 
 async function requireGoogleAuth(env, idToken) {
   const fbKey = getFbKey(env);
@@ -961,14 +858,12 @@ async function verifyFirebaseToken(apiKey, idToken) {
   try {
     const res = await fetchWithTimeout(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idToken }) }, 6000);
     if (!res.ok) return null;
-    const u = (await res.json())?.users?.[0];
-    if (!u?.localId) return null;
+    const u = (await res.json())?.users?.[0]; if (!u?.localId) return null;
     const providers = Array.isArray(u.providerUserInfo) ? u.providerUserInfo.map((p) => String(p?.providerId || "")) : [];
     return { uid: String(u.localId), email: String(u.email || "").trim().toLowerCase(), emailVerified: Boolean(u.emailVerified), displayName: String(u.displayName || "").trim(), photoUrl: sanitizeHttps(u.photoUrl || ""), providers, isGoogle: providers.includes("google.com") };
   } catch (err) { console.error("Token verify error:", err); return null; }
 }
 const toSessionInfo = (env, u) => ({ uid: u.uid, displayName: u.displayName, email: u.email, photoUrl: u.photoUrl, isGoogle: u.isGoogle, isAdmin: isAdminUser(env, u) });
-
 async function loadApprovedServices(env, idToken, bypassCache, cfg) {
   const projectId = getProjectId(env), now = Date.now(), ttl = cfg?.cacheTtlMs || DEFAULT_CACHE_TTL_MS, lim = cfg?.servicesQueryLimit || 300;
   if (!bypassCache && servicesCache.projectId === projectId && now - servicesCache.timestamp < ttl) return { items: servicesCache.items, status: "cache", error: "" };
@@ -977,8 +872,7 @@ async function loadApprovedServices(env, idToken, bypassCache, cfg) {
   return res;
 }
 async function runCollectionQuery(env, idToken, collectionId, fieldPath, stringVal, limit, parser) {
-  const headers = { "Content-Type": "application/json" };
-  if (idToken) headers.Authorization = `Bearer ${idToken}`;
+  const headers = { "Content-Type": "application/json" }; if (idToken) headers.Authorization = `Bearer ${idToken}`;
   const structuredQuery = { from: [{ collectionId }], limit: Math.min(Math.max(Number(limit) || 100, 1), 1000) };
   if (fieldPath) structuredQuery.where = { fieldFilter: { field: { fieldPath }, op: "EQUAL", value: { stringValue: String(stringVal) } } };
   try {
@@ -993,31 +887,26 @@ async function fsDocRequest(url, options, label, parser = parseServiceDoc) {
   try {
     const res = await fetchWithTimeout(url, options, 7000);
     if (!res.ok) { const raw = await res.text(); console.error(`${label} error:`, res.status, raw); return { doc: null, status: res.status, error: parseGoogleError(raw) }; }
-    if (options.method === "DELETE") return { doc: null, status: res.status, error: "" };
-    return { doc: parser(await res.json()), status: res.status, error: "" };
+    return options.method === "DELETE" ? { doc: null, status: res.status, error: "" } : { doc: parser(await res.json()), status: res.status, error: "" };
   } catch (err) { return { doc: null, status: "exception", error: String(err) }; }
 }
 const readBusinessById = (env, idToken, id) => fsDocRequest(`${fsBaseUrl(env)}/services/${encodeURIComponent(id)}`, { headers: idToken ? { Authorization: `Bearer ${idToken}` } : {} }, "Firestore read");
 const patchDocFields = (env, idToken, col, id, fields, parser, label) => {
-  const keys = Object.keys(fields);
-  if (keys.length === 0) return Promise.resolve({ doc: null, status: 400, error: "empty_patch" });
+  const keys = Object.keys(fields); if (keys.length === 0) return Promise.resolve({ doc: null, status: 400, error: "empty_patch" });
   const mask = keys.map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join("&");
   return fsDocRequest(`${fsBaseUrl(env)}/${col}/${encodeURIComponent(id)}?${mask}`, { method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` }, body: JSON.stringify({ fields: encodeFields(fields) }) }, label, parser);
 };
-
 function parseServiceDoc(doc) {
   if (!doc?.fields) return null;
-  const fullName = String(doc.name || "");
-  const d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
+  const fullName = String(doc.name || ""), d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
   const lat = toCoord(d.lat, -90, 90), lng = toCoord(d.lng, -180, 180), okCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
   const products = (Array.isArray(d.products) ? d.products : []).filter((p) => p && typeof p === "object" && String(p.name || "").trim()).map((p) => ({ name: String(p.name).trim(), price: toFinite(p.price), unit: String(p.unit || "").trim(), available: typeof p.available === "boolean" ? p.available : true }));
-  const keywords = parseStringList(d.keywords, 30, 40);
   return {
     id: fullName.includes("/") ? fullName.split("/").pop() : `fs_${Math.random().toString(36).slice(2, 9)}`,
     name: String(d.name || "").trim(), category: normalizeSlug(d.category) || "all", phone: String(d.phone || "").trim(), whatsapp: String(d.whatsapp || "").trim(),
     address: String(d.address || "").trim(), hours: String(d.hours || "").trim(), description: String(d.description || "").trim(),
     logoUrl: sanitizeHttps(d.logoUrl || ""), coverUrl: sanitizeHttps(d.coverUrl || ""), isOpen: typeof d.isOpen === "boolean" ? d.isOpen : null,
-    hasDelivery: typeof d.hasDelivery === "boolean" ? d.hasDelivery : null, lat: okCoords ? lat : null, lng: okCoords ? lng : null, rating: 0, ratingCount: 0, keywords, products,
+    hasDelivery: typeof d.hasDelivery === "boolean" ? d.hasDelivery : null, lat: okCoords ? lat : null, lng: okCoords ? lng : null, rating: 0, ratingCount: 0, keywords: parseStringList(d.keywords, 30, 40), products,
     extra: d.extra && typeof d.extra === "object" && !Array.isArray(d.extra) ? d.extra : {},
     ownerUid: String(d.ownerUid || "").trim(), ownerName: String(d.ownerName || "").trim(), ownerEmail: String(d.ownerEmail || "").trim(),
     status: String(d.status || "approved").trim(), verified: d.verified === true, verifiedAt: d.verifiedAt || null, verifiedBy: String(d.verifiedBy || "").trim(),
@@ -1028,7 +917,6 @@ function parseServiceDoc(doc) {
 const toPublicPlace = (i) => ({ id: i.id, name: i.name, category: i.category, phone: i.phone, whatsapp: i.whatsapp, address: i.address, hours: i.hours, description: i.description, logoUrl: i.logoUrl, coverUrl: i.coverUrl, isOpen: i.isOpen, hasDelivery: i.hasDelivery, lat: i.lat, lng: i.lng, rating: i.rating, ratingCount: i.ratingCount, keywords: i.keywords, products: i.products, matchedProducts: i.matchedProducts || i.products.slice(0, 12), extra: i.extra || {}, verified: i.verified, status: i.status, mapsUrl: i.mapsUrl, source: i.source });
 const toOwnerPlace = (i) => ({ ...toPublicPlace(i), ownerUid: i.ownerUid, ownerName: i.ownerName, ownerEmail: i.ownerEmail, verifiedAt: i.verifiedAt, rejectReason: i.rejectReason, createdAt: i.createdAt, updatedAt: i.updatedAt });
 const toAdminPlace = (i) => ({ ...toOwnerPlace(i), verifiedBy: i.verifiedBy });
-
 function buildEditablePatch(body, cfg) {
   const patch = {};
   if (hasOwn(body, "name")) patch.name = sanitizeText(body.name, 100);
@@ -1079,18 +967,12 @@ function encodeFirestoreValue(val) {
   return { nullValue: null };
 }
 
-// ==================== البحث والرد عبر Gemini ====================
-
 function scoreTextItems(items, query, stopWords, textFn, limit, requireHit) {
   if (!Array.isArray(items) || items.length === 0) return [];
   const tokens = normalizeAr(query).split(" ").filter((t) => t.length >= 2 && !stopWords.has(t));
   const scored = items.map((entry) => {
-    const hay = normalizeAr(textFn(entry));
-    let score = 0;
-    for (const tok of tokens) {
-      const stem = tok.length > 3 && tok.startsWith("ال") ? tok.slice(2) : tok;
-      if (hay.includes(tok) || (stem.length >= 3 && hay.includes(stem))) score += 10;
-    }
+    const hay = normalizeAr(textFn(entry)); let score = 0;
+    for (const tok of tokens) { const stem = tok.length > 3 && tok.startsWith("ال") ? tok.slice(2) : tok; if (hay.includes(tok) || (stem.length >= 3 && hay.includes(stem))) score += 10; }
     return { entry, score };
   });
   const hits = scored.filter((x) => x.score > 0).sort((a, b) => b.score - a.score).map((x) => x.entry);
@@ -1098,8 +980,7 @@ function scoreTextItems(items, query, stopWords, textFn, limit, requireHit) {
 }
 function rankServices(services, query, intents, cfg) {
   if (!Array.isArray(services) || services.length === 0) return [];
-  const stopWords = getStopWords(cfg);
-  const tokens = normalizeAr(query).split(" ").filter((t) => t.length >= 2 && !stopWords.has(t));
+  const stopWords = getStopWords(cfg), tokens = normalizeAr(query).split(" ").filter((t) => t.length >= 2 && !stopWords.has(t));
   const noFilterText = tokens.length === 0 && !intents.category;
   return services.map((item) => {
     const normName = normalizeAr(item.name), normAddr = normalizeAr(item.address), normDesc = normalizeAr(item.description), normKw = normalizeAr(item.keywords.join(" "));
@@ -1145,8 +1026,7 @@ async function replyWithGemini(env, query, history, candidates, intents, totalCo
     (hasPlaces ? `\nنتائج دليل الأنشطة: ${JSON.stringify(compact)}` : "") +
     (hasPrices ? `\nأسعار بورصة اليوم المسجلة: ${JSON.stringify(marketPrices)}` : "") +
     (hasSec ? `\nمشاركات وأقسام التطبيق المسجلة: ${JSON.stringify(sectionItems)}` : "");
-  const raw = await callGemini(env, sys, userPrompt, 0.2, 2048, cfg);
-  const parsed = parseJsonSafe(raw);
+  const raw = await callGemini(env, sys, userPrompt, 0.2, 2048, cfg), parsed = parseJsonSafe(raw);
   if (parsed?.reply_ar && typeof parsed.reply_ar === "string") {
     const r = parsed.best_index !== undefined ? parsed.best_index : 0, numIdx = typeof r === "string" ? Number(r) : r;
     return { reply_ar: parsed.reply_ar.trim(), bestIndex: hasPlaces && Number.isInteger(numIdx) && numIdx >= 0 && numIdx < candidates.length ? numIdx : 0 };
