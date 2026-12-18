@@ -1,6 +1,4 @@
 const GEMINI_API_KEY = "";
-const WORKER_MODE = "dynamic-expandable-v3-imgbb";
-const WORKER_BUILD = "2026-12-18";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -66,7 +64,6 @@ const getAiModelInfo = (env, cfg) => {
 };
 const getProjectId = (env) => String(env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID).trim();
 const getFbKey = (env) => String(env.FIREBASE_WEB_API_KEY || "").trim();
-const getImgbbKey = (env) => String(env.IMGBB_API_KEY || "").trim();
 const getImageProvider = (env) => {
   const cloud = String(env.CLOUDINARY_CLOUD_NAME || "").trim();
   const preset = String(env.CLOUDINARY_UPLOAD_PRESET || "").trim();
@@ -74,7 +71,7 @@ const getImageProvider = (env) => {
   const secret = String(env.CLOUDINARY_API_SECRET || "").trim();
   if (cloud && key && secret) return "cloudinary_signed";
   if (cloud && preset) return "cloudinary_unsigned";
-  if (getImgbbKey(env)) return "imgbb";
+  if (String(env.IMGBB_API_KEY || "").trim()) return "imgbb";
   return "none";
 };
 async function sha1Hex(text) {
@@ -155,8 +152,7 @@ export default {
       const { cfg } = await loadAppConfig(env, "", false);
       const ai = getAiModelInfo(env, cfg);
       const imgProvider = getImageProvider(env);
-      const hasImgbb = Boolean(getImgbbKey(env));
-      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: WORKER_MODE, worker_build: WORKER_BUILD, has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, imgbb_configured: hasImgbb, auth_enforced_public: requireAuthPublic });
+      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: "dynamic-expandable-v2", has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, auth_enforced_public: requireAuthPublic });
     }
     if (request.method !== "POST") return jsonRes({ reply_ar: "الطريقة غير مدعومة.", lat: null, lng: null, places: [] }, 405);
     const idToken = getBearer(request);
@@ -299,18 +295,15 @@ async function handleUploadImage(body, env, idToken) {
       if (!res.ok) return jsonRes({ ok: false, error: data?.error?.message || raw.slice(0, 300), reply_ar: `فشل رفع الصورة إلى Cloudinary: ${data?.error?.message || res.status}` }, 502);
       uploadedUrl = sanitizeHttps(data?.secure_url || data?.url || "");
     } else if (provider === "imgbb") {
-      const imgbbKey = getImgbbKey(env);
+      const imgbbKey = String(env.IMGBB_API_KEY || "").trim();
       const form = new FormData();
       form.append("image", cleanB64);
       const res = await fetchWithTimeout(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(imgbbKey)}`, { method: "POST", body: form }, 20000);
       const raw = await res.text();
       let data = null;
       try { data = JSON.parse(raw); } catch { data = null; }
-      if (!res.ok || !data?.success) {
-        const msg = data?.error?.message || raw.slice(0, 300);
-        return jsonRes({ ok: false, error: msg, reply_ar: `فشل رفع الصورة إلى ImgBB: ${msg || res.status}` }, 502);
-      }
-      uploadedUrl = sanitizeHttps(data?.data?.url || data?.data?.display_url || data?.data?.image?.url || "");
+      if (!res.ok || !data?.success) return jsonRes({ ok: false, error: data?.error?.message || raw.slice(0, 300), reply_ar: `فشل رفع الصورة إلى ImgBB: ${data?.error?.message || res.status}` }, 502);
+      uploadedUrl = sanitizeHttps(data?.data?.url || data?.data?.display_url || "");
     }
     if (!uploadedUrl) return jsonRes({ ok: false, reply_ar: "تم الاتصال بمخزن الصور لكن لم يعُد رابط https صالح." }, 502);
     return jsonRes({ ok: true, url: uploadedUrl, image_url: uploadedUrl, imageUrl: uploadedUrl, image_type: imageType, provider, reply_ar: "تم رفع الصورة بنجاح." });
@@ -325,8 +318,6 @@ async function handleDiag(env, fbKey, requireAuthPublic) {
   const cfgRes = await loadAppConfig(env, "", true);
   const cfg = cfgRes.cfg, aiInfo = getAiModelInfo(env, cfg);
   const imgProvider = getImageProvider(env);
-  const hasImgbbKey = Boolean(getImgbbKey(env));
-  const hasCloudinary = imgProvider === "cloudinary_signed" || imgProvider === "cloudinary_unsigned";
   const [fsDiag, mpDiag, secDiag] = await Promise.all([
     loadApprovedServices(env, "", true, cfg),
     loadMarketPrices(env, "", { bypassCache: true, includeInactive: false }, cfg),
@@ -344,14 +335,13 @@ async function handleDiag(env, fbKey, requireAuthPublic) {
     } catch (err) { aiStatus = "exception"; aiError = String(err); }
   }
   return jsonRes({
-    status: "ok", mode: WORKER_MODE, worker_build: WORKER_BUILD, ai_model: aiInfo.model, ai_model_source: aiInfo.source, ai_http_status: aiStatus, ai_reply_preview: aiReplyPreview, ai_error: aiError,
+    status: "ok", mode: "dynamic-expandable-v2", ai_model: aiInfo.model, ai_model_source: aiInfo.source, ai_http_status: aiStatus, ai_reply_preview: aiReplyPreview, ai_error: aiError,
     config_http_status: cfgRes.status, config_exists: cfgRes.exists, config_error: cfgRes.error || null,
     service_categories_count: cfg.serviceCategories.length, market_categories_count: cfg.marketCategories.length, custom_sections_count: cfg.customSections.length,
     firestore_http_status: fsDiag.status, approved_services_count: fsDiag.items.length, verified_services_count: fsDiag.items.filter((x) => x.verified).length, firestore_error: fsDiag.error || null, sample_service: fsDiag.items[0]?.name || null,
     market_prices_http_status: mpDiag.status, market_prices_count: mpDiag.items.length, market_prices_error: mpDiag.error || null,
     sections_data_http_status: secDiag.status, sections_data_count: secDiag.items.length, sections_data_error: secDiag.error || null,
-    has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, imgbb_configured: hasImgbbKey, cloudinary_configured: hasCloudinary,
-    has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
+    has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
   });
 }
 
