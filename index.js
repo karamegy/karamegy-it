@@ -1,3 +1,0 @@
-name = "dry-voice-98ef"
-main = "index.js"
-compatibility_date = "2026-01-01"
