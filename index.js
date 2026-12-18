@@ -46,6 +46,9 @@ const RANGE_REST_RE = /^(?:[-–—]|إلى|الى|الي)\s*\d/;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 const MODEL_RE = /^gemini-[a-z0-9.-]{2,60}$/i;
 const BAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const ALLOWED_IMAGE_TYPES = new Set(["logo", "cover", "image", "product"]);
+const MAX_IMAGE_BASE64_LEN = 5500000;
 let servicesCache = { timestamp: 0, projectId: "", items: [] };
 let pricesCache = { timestamp: 0, projectId: "", items: [] };
 let sectionsCache = { timestamp: 0, projectId: "", items: [] };
@@ -61,6 +64,20 @@ const getAiModelInfo = (env, cfg) => {
 };
 const getProjectId = (env) => String(env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID).trim();
 const getFbKey = (env) => String(env.FIREBASE_WEB_API_KEY || "").trim();
+const getImageProvider = (env) => {
+  const cloud = String(env.CLOUDINARY_CLOUD_NAME || "").trim();
+  const preset = String(env.CLOUDINARY_UPLOAD_PRESET || "").trim();
+  const key = String(env.CLOUDINARY_API_KEY || "").trim();
+  const secret = String(env.CLOUDINARY_API_SECRET || "").trim();
+  if (cloud && key && secret) return "cloudinary_signed";
+  if (cloud && preset) return "cloudinary_unsigned";
+  if (String(env.IMGBB_API_KEY || "").trim()) return "imgbb";
+  return "none";
+};
+async function sha1Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 const splitList = (v, lower = false) => String(v || "").split(/[,\s]+/).map((s) => (lower ? s.trim().toLowerCase() : s.trim())).filter(Boolean);
 const getAdminUids = (env) => splitList(env.ADMIN_UIDS);
 const getAdminEmails = (env) => splitList(env.ADMIN_EMAILS, true);
@@ -134,7 +151,8 @@ export default {
       if (url.searchParams.get("test") === "diag") return handleDiag(env, fbKey, requireAuthPublic);
       const { cfg } = await loadAppConfig(env, "", false);
       const ai = getAiModelInfo(env, cfg);
-      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: "dynamic-expandable-v2", has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), auth_enforced_public: requireAuthPublic });
+      const imgProvider = getImageProvider(env);
+      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: "dynamic-expandable-v2", has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, auth_enforced_public: requireAuthPublic });
     }
     if (request.method !== "POST") return jsonRes({ reply_ar: "الطريقة غير مدعومة.", lat: null, lng: null, places: [] }, 405);
     const idToken = getBearer(request);
@@ -155,6 +173,7 @@ export default {
       if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل أنشطتك حالياً." }, 502);
       return jsonRes({ ok: true, isAdmin, profile, businesses: sortUpdatedDesc(res.items).map(toOwnerPlace) });
     }
+    if (action === "upload_image") return handleUploadImage(body, env, idToken);
     if (action === "submit_business") return handleSubmitBusiness(body, env, idToken, cfg);
     if (action === "update_my_business" || action === "resubmit_business" || action === "toggle_open") return handleOwnerMutation(action, body, env, idToken, cfg);
     if (action === "submit_item") return handleSectionAction(action, body, env, idToken, cfg);
@@ -230,10 +249,75 @@ export default {
   },
 };
 
+// ==================== رفع الصور (Cloudinary / ImgBB) ====================
+
+async function handleUploadImage(body, env, idToken) {
+  const auth = await requireGoogleAuth(env, idToken);
+  if (auth.errorResponse) return auth.errorResponse;
+  const provider = getImageProvider(env);
+  if (provider === "none") {
+    return jsonRes({ ok: false, reply_ar: "مخزن الصور غير مُعد بعد في Cloudflare. أضف إعدادات Cloudinary أو IMGBB_API_KEY." }, 503);
+  }
+  const rawType = String(body?.image_type || body?.imageType || "logo").trim().toLowerCase();
+  const imageType = ALLOWED_IMAGE_TYPES.has(rawType) ? rawType : "image";
+  const rawB64 = String(body?.image_base64 || body?.imageBase64 || "").trim();
+  const dataUriMatch = rawB64.match(/^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
+  const cleanB64 = (dataUriMatch ? dataUriMatch[2] : rawB64).replace(/\s+/g, "");
+  const rawMime = String(dataUriMatch ? dataUriMatch[1] : (body?.mime_type || body?.mimeType || "image/jpeg")).trim().toLowerCase();
+  const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) return jsonRes({ ok: false, reply_ar: "نوع الصورة غير مدعوم. استخدم JPG أو PNG أو WEBP." }, 400);
+  if (!cleanB64 || !/^[A-Za-z0-9+/=]+$/.test(cleanB64)) return jsonRes({ ok: false, reply_ar: "بيانات الصورة غير صالحة." }, 400);
+  if (cleanB64.length > MAX_IMAGE_BASE64_LEN) return jsonRes({ ok: false, reply_ar: "حجم الصورة كبير جداً، اختر صورة أصغر." }, 413);
+
+  try {
+    let uploadedUrl = "";
+    if (provider === "cloudinary_signed" || provider === "cloudinary_unsigned") {
+      const cloud = String(env.CLOUDINARY_CLOUD_NAME || "").trim();
+      const form = new FormData();
+      form.append("file", `data:${mimeType};base64,${cleanB64}`);
+      if (provider === "cloudinary_signed") {
+        const key = String(env.CLOUDINARY_API_KEY || "").trim();
+        const secret = String(env.CLOUDINARY_API_SECRET || "").trim();
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const folder = `shabramant/${imageType}`;
+        const signature = await sha1Hex(`folder=${folder}&timestamp=${timestamp}${secret}`);
+        form.append("api_key", key);
+        form.append("timestamp", timestamp);
+        form.append("folder", folder);
+        form.append("signature", signature);
+      } else {
+        form.append("upload_preset", String(env.CLOUDINARY_UPLOAD_PRESET || "").trim());
+      }
+      const res = await fetchWithTimeout(`https://api.cloudinary.com/v1_1/${encodeURIComponent(cloud)}/image/upload`, { method: "POST", body: form }, 20000);
+      const raw = await res.text();
+      let data = null;
+      try { data = JSON.parse(raw); } catch { data = null; }
+      if (!res.ok) return jsonRes({ ok: false, error: data?.error?.message || raw.slice(0, 300), reply_ar: `فشل رفع الصورة إلى Cloudinary: ${data?.error?.message || res.status}` }, 502);
+      uploadedUrl = sanitizeHttps(data?.secure_url || data?.url || "");
+    } else if (provider === "imgbb") {
+      const imgbbKey = String(env.IMGBB_API_KEY || "").trim();
+      const form = new FormData();
+      form.append("image", cleanB64);
+      const res = await fetchWithTimeout(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(imgbbKey)}`, { method: "POST", body: form }, 20000);
+      const raw = await res.text();
+      let data = null;
+      try { data = JSON.parse(raw); } catch { data = null; }
+      if (!res.ok || !data?.success) return jsonRes({ ok: false, error: data?.error?.message || raw.slice(0, 300), reply_ar: `فشل رفع الصورة إلى ImgBB: ${data?.error?.message || res.status}` }, 502);
+      uploadedUrl = sanitizeHttps(data?.data?.url || data?.data?.display_url || "");
+    }
+    if (!uploadedUrl) return jsonRes({ ok: false, reply_ar: "تم الاتصال بمخزن الصور لكن لم يعُد رابط https صالح." }, 502);
+    return jsonRes({ ok: true, url: uploadedUrl, image_url: uploadedUrl, imageUrl: uploadedUrl, image_type: imageType, provider, reply_ar: "تم رفع الصورة بنجاح." });
+  } catch (err) {
+    console.error("Image upload error:", err);
+    return jsonRes({ ok: false, error: String(err), reply_ar: "حدث خطأ أثناء الاتصال بمخزن الصور، حاول مجدداً." }, 502);
+  }
+}
+
 async function handleDiag(env, fbKey, requireAuthPublic) {
   const aiKey = getAiKey(env);
   const cfgRes = await loadAppConfig(env, "", true);
   const cfg = cfgRes.cfg, aiInfo = getAiModelInfo(env, cfg);
+  const imgProvider = getImageProvider(env);
   const [fsDiag, mpDiag, secDiag] = await Promise.all([
     loadApprovedServices(env, "", true, cfg),
     loadMarketPrices(env, "", { bypassCache: true, includeInactive: false }, cfg),
@@ -257,7 +341,7 @@ async function handleDiag(env, fbKey, requireAuthPublic) {
     firestore_http_status: fsDiag.status, approved_services_count: fsDiag.items.length, verified_services_count: fsDiag.items.filter((x) => x.verified).length, firestore_error: fsDiag.error || null, sample_service: fsDiag.items[0]?.name || null,
     market_prices_http_status: mpDiag.status, market_prices_count: mpDiag.items.length, market_prices_error: mpDiag.error || null,
     sections_data_http_status: secDiag.status, sections_data_count: secDiag.items.length, sections_data_error: secDiag.error || null,
-    has_firebase_web_api_key: Boolean(fbKey), has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
+    has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
   });
 }
 
