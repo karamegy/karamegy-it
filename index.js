@@ -1,4 +1,6 @@
 const GEMINI_API_KEY = "";
+const WORKER_MODE = "dynamic-expandable-v4-firestore-img";
+const WORKER_BUILD = "2026-12-18";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -64,6 +66,7 @@ const getAiModelInfo = (env, cfg) => {
 };
 const getProjectId = (env) => String(env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID).trim();
 const getFbKey = (env) => String(env.FIREBASE_WEB_API_KEY || "").trim();
+const getImgbbKey = (env) => String(env.IMGBB_API_KEY || "").trim();
 const getImageProvider = (env) => {
   const cloud = String(env.CLOUDINARY_CLOUD_NAME || "").trim();
   const preset = String(env.CLOUDINARY_UPLOAD_PRESET || "").trim();
@@ -71,8 +74,7 @@ const getImageProvider = (env) => {
   const secret = String(env.CLOUDINARY_API_SECRET || "").trim();
   if (cloud && key && secret) return "cloudinary_signed";
   if (cloud && preset) return "cloudinary_unsigned";
-  if (String(env.IMGBB_API_KEY || "").trim()) return "imgbb";
-  return "none";
+  return "firestore";
 };
 async function sha1Hex(text) {
   const buf = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(text));
@@ -144,6 +146,9 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     if (path === "/favicon.ico") return new Response(null, { status: 204 });
+    if (request.method === "GET" && path.startsWith("/img/")) {
+      return handleServeImage(path.slice(5), env);
+    }
     if (path !== "/" && path !== "/api/assistant") return jsonRes({ reply_ar: "المسار غير موجود.", lat: null, lng: null, places: [] }, 404);
     const hasAiKey = Boolean(getAiKey(env)), fbKey = getFbKey(env);
     const requireAuthPublic = Boolean(fbKey) && String(env.REQUIRE_AUTH || "false").toLowerCase() === "true";
@@ -152,7 +157,8 @@ export default {
       const { cfg } = await loadAppConfig(env, "", false);
       const ai = getAiModelInfo(env, cfg);
       const imgProvider = getImageProvider(env);
-      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: "dynamic-expandable-v2", has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, auth_enforced_public: requireAuthPublic });
+      const hasImgbb = Boolean(getImgbbKey(env));
+      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: WORKER_MODE, worker_build: WORKER_BUILD, has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, imgbb_configured: hasImgbb, auth_enforced_public: requireAuthPublic });
     }
     if (request.method !== "POST") return jsonRes({ reply_ar: "الطريقة غير مدعومة.", lat: null, lng: null, places: [] }, 405);
     const idToken = getBearer(request);
@@ -173,7 +179,7 @@ export default {
       if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل أنشطتك حالياً." }, 502);
       return jsonRes({ ok: true, isAdmin, profile, businesses: sortUpdatedDesc(res.items).map(toOwnerPlace) });
     }
-    if (action === "upload_image") return handleUploadImage(body, env, idToken);
+    if (action === "upload_image") return handleUploadImage(body, env, idToken, url.origin);
     if (action === "submit_business") return handleSubmitBusiness(body, env, idToken, cfg);
     if (action === "update_my_business" || action === "resubmit_business" || action === "toggle_open") return handleOwnerMutation(action, body, env, idToken, cfg);
     if (action === "submit_item") return handleSectionAction(action, body, env, idToken, cfg);
@@ -249,14 +255,14 @@ export default {
   },
 };
 
-// ==================== رفع الصور (Cloudinary / ImgBB) ====================
+// ==================== رفع وعرض الصور (Firestore / Cloudinary) ====================
 
-async function handleUploadImage(body, env, idToken) {
+async function handleUploadImage(body, env, idToken, origin = "") {
   const auth = await requireGoogleAuth(env, idToken);
   if (auth.errorResponse) return auth.errorResponse;
   const provider = getImageProvider(env);
   if (provider === "none") {
-    return jsonRes({ ok: false, reply_ar: "مخزن الصور غير مُعد بعد في Cloudflare. أضف إعدادات Cloudinary أو IMGBB_API_KEY." }, 503);
+    return jsonRes({ ok: false, reply_ar: "مخزن الصور غير مُعد بعد في Cloudflare." }, 503);
   }
   const rawType = String(body?.image_type || body?.imageType || "logo").trim().toLowerCase();
   const imageType = ALLOWED_IMAGE_TYPES.has(rawType) ? rawType : "image";
@@ -294,16 +300,47 @@ async function handleUploadImage(body, env, idToken) {
       try { data = JSON.parse(raw); } catch { data = null; }
       if (!res.ok) return jsonRes({ ok: false, error: data?.error?.message || raw.slice(0, 300), reply_ar: `فشل رفع الصورة إلى Cloudinary: ${data?.error?.message || res.status}` }, 502);
       uploadedUrl = sanitizeHttps(data?.secure_url || data?.url || "");
-    } else if (provider === "imgbb") {
-      const imgbbKey = String(env.IMGBB_API_KEY || "").trim();
-      const form = new FormData();
-      form.append("image", cleanB64);
-      const res = await fetchWithTimeout(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(imgbbKey)}`, { method: "POST", body: form }, 20000);
-      const raw = await res.text();
-      let data = null;
-      try { data = JSON.parse(raw); } catch { data = null; }
-      if (!res.ok || !data?.success) return jsonRes({ ok: false, error: data?.error?.message || raw.slice(0, 300), reply_ar: `فشل رفع الصورة إلى ImgBB: ${data?.error?.message || res.status}` }, 502);
-      uploadedUrl = sanitizeHttps(data?.data?.url || data?.data?.display_url || "");
+    } else if (provider === "firestore") {
+      const imgId = `img_${Date.now().toString(36)}_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
+      const projectId = getProjectId(env);
+      const now = new Date().toISOString();
+      const CHUNK = 700000;
+      const chunks = [];
+      for (let i = 0; i < cleanB64.length; i += CHUNK) chunks.push(cleanB64.slice(i, i + CHUNK));
+      const writes = [];
+      if (chunks.length === 1) {
+        writes.push({
+          update: {
+            name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}`,
+            fields: encodeFields({ mimeType, imageType, chunkCount: 0, data: chunks[0], ownerUid: auth.user.uid, createdAt: now }),
+          },
+        });
+      } else {
+        writes.push({
+          update: {
+            name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}`,
+            fields: encodeFields({ mimeType, imageType, chunkCount: chunks.length, ownerUid: auth.user.uid, createdAt: now }),
+          },
+        });
+        for (let i = 0; i < chunks.length; i++) {
+          writes.push({
+            update: {
+              name: `projects/${projectId}/databases/(default)/documents/uploaded_images/${imgId}_c${i}`,
+              fields: encodeFields({ data: chunks[i], parentId: imgId, index: i, ownerUid: auth.user.uid, createdAt: now }),
+            },
+          });
+        }
+      }
+      const cRes = await fetchWithTimeout(`${fsBaseUrl(env)}:commit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.idToken}` },
+        body: JSON.stringify({ writes }),
+      }, 20000);
+      if (!cRes.ok) {
+        const errTxt = parseGoogleError(await cRes.text());
+        return jsonRes({ ok: false, error: errTxt, reply_ar: `فشل حفظ الصورة في Firestore: ${errTxt}` }, cRes.status === 403 ? 403 : 502);
+      }
+      uploadedUrl = sanitizeHttps(`${origin}/img/${imgId}`);
     }
     if (!uploadedUrl) return jsonRes({ ok: false, reply_ar: "تم الاتصال بمخزن الصور لكن لم يعُد رابط https صالح." }, 502);
     return jsonRes({ ok: true, url: uploadedUrl, image_url: uploadedUrl, imageUrl: uploadedUrl, image_type: imageType, provider, reply_ar: "تم رفع الصورة بنجاح." });
@@ -313,11 +350,55 @@ async function handleUploadImage(body, env, idToken) {
   }
 }
 
+async function handleServeImage(rawId, env) {
+  const imgId = String(rawId || "").trim();
+  if (!isValidId(imgId)) return new Response("Not found", { status: 404, headers: CORS_HEADERS });
+  try {
+    const metaRes = await fetchWithTimeout(`${fsBaseUrl(env)}/uploaded_images/${encodeURIComponent(imgId)}`, {}, 8000);
+    if (!metaRes.ok) return new Response("Not found", { status: metaRes.status === 404 ? 404 : 502, headers: CORS_HEADERS });
+    const metaJson = await metaRes.json();
+    const f = metaJson?.fields || {};
+    const mimeType = ALLOWED_IMAGE_MIMES.has(f.mimeType?.stringValue) ? f.mimeType.stringValue : "image/jpeg";
+    const chunkCount = Number(f.chunkCount?.integerValue || 0);
+    let fullB64 = "";
+    if (chunkCount <= 1) {
+      fullB64 = String(f.data?.stringValue || "");
+    } else {
+      const parts = await Promise.all(
+        Array.from({ length: chunkCount }, async (_, i) => {
+          const r = await fetchWithTimeout(`${fsBaseUrl(env)}/uploaded_images/${encodeURIComponent(`${imgId}_c${i}`)}`, {}, 8000);
+          if (!r.ok) return "";
+          const j = await r.json();
+          return String(j?.fields?.data?.stringValue || "");
+        })
+      );
+      if (parts.some((p) => !p)) return new Response("Corrupt image", { status: 502, headers: CORS_HEADERS });
+      fullB64 = parts.join("");
+    }
+    if (!fullB64) return new Response("Empty image", { status: 404, headers: CORS_HEADERS });
+    const binStr = atob(fullB64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": mimeType,
+        "Cache-Control": "public, max-age=31536000, immutable",
+        ...CORS_HEADERS,
+      },
+    });
+  } catch {
+    return new Response("Error loading image", { status: 502, headers: CORS_HEADERS });
+  }
+}
+
 async function handleDiag(env, fbKey, requireAuthPublic) {
   const aiKey = getAiKey(env);
   const cfgRes = await loadAppConfig(env, "", true);
   const cfg = cfgRes.cfg, aiInfo = getAiModelInfo(env, cfg);
   const imgProvider = getImageProvider(env);
+  const hasImgbbKey = Boolean(getImgbbKey(env));
+  const hasCloudinary = imgProvider === "cloudinary_signed" || imgProvider === "cloudinary_unsigned";
   const [fsDiag, mpDiag, secDiag] = await Promise.all([
     loadApprovedServices(env, "", true, cfg),
     loadMarketPrices(env, "", { bypassCache: true, includeInactive: false }, cfg),
@@ -335,13 +416,14 @@ async function handleDiag(env, fbKey, requireAuthPublic) {
     } catch (err) { aiStatus = "exception"; aiError = String(err); }
   }
   return jsonRes({
-    status: "ok", mode: "dynamic-expandable-v2", ai_model: aiInfo.model, ai_model_source: aiInfo.source, ai_http_status: aiStatus, ai_reply_preview: aiReplyPreview, ai_error: aiError,
+    status: "ok", mode: WORKER_MODE, worker_build: WORKER_BUILD, ai_model: aiInfo.model, ai_model_source: aiInfo.source, ai_http_status: aiStatus, ai_reply_preview: aiReplyPreview, ai_error: aiError,
     config_http_status: cfgRes.status, config_exists: cfgRes.exists, config_error: cfgRes.error || null,
     service_categories_count: cfg.serviceCategories.length, market_categories_count: cfg.marketCategories.length, custom_sections_count: cfg.customSections.length,
     firestore_http_status: fsDiag.status, approved_services_count: fsDiag.items.length, verified_services_count: fsDiag.items.filter((x) => x.verified).length, firestore_error: fsDiag.error || null, sample_service: fsDiag.items[0]?.name || null,
     market_prices_http_status: mpDiag.status, market_prices_count: mpDiag.items.length, market_prices_error: mpDiag.error || null,
     sections_data_http_status: secDiag.status, sections_data_count: secDiag.items.length, sections_data_error: secDiag.error || null,
-    has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
+    has_firebase_web_api_key: Boolean(fbKey), has_image_storage: imgProvider !== "none", image_provider: imgProvider, imgbb_configured: hasImgbbKey, cloudinary_configured: hasCloudinary,
+    has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
   });
 }
 
