@@ -1,6 +1,6 @@
 const GEMINI_API_KEY = "";
 const WORKER_MODE = "dynamic-expandable-v4";
-const WORKER_BUILD = "2026-12-19";
+const WORKER_BUILD = "2026-12-19-r2";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -10,6 +10,7 @@ const CONFIG_COLLECTION = "app_config";
 const CONFIG_DOC_ID = "main";
 const SECTIONS_COLLECTION = "sections_data";
 const LEGACY_SECTIONS = new Set(["city_alerts", "blood_requests", "city_reports"]);
+const PUBLIC_REPORT_STATUSES = new Set(["approved", "in_progress", "resolved"]);
 const CORS_HEADERS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization" };
 const MARKET_PUBLIC_ACTIONS = new Set(["list_market_prices"]);
 const MARKET_ADMIN_ACTIONS = new Set(["admin_list_market_prices", "admin_save_market_price", "admin_delete_market_price", "admin_bulk_market_prices"]);
@@ -29,7 +30,7 @@ const DEFAULT_MARKET_CATEGORIES = [
 const DEFAULT_CUSTOM_SECTIONS = [
   { key: "city_alerts", label: "تنبيهات المدينة", description: "التنبيهات العاجلة لشبرامنت", publicRead: true, allowUserSubmit: false, allowAnonSubmit: false, autoApprove: false, active: true, sortOrder: 10 },
   { key: "blood_requests", label: "نداءات التبرع بالدم", description: "طلبات الدم العاجلة", publicRead: true, allowUserSubmit: false, allowAnonSubmit: false, autoApprove: false, active: true, sortOrder: 20 },
-  { key: "city_reports", label: "بلاغات المواطنين", description: "شكاوى وبلاغات الأهالي", publicRead: false, allowUserSubmit: true, allowAnonSubmit: true, autoApprove: false, active: true, sortOrder: 30 },
+  { key: "city_reports", label: "بلاغات المواطنين", description: "شكاوى وبلاغات الأهالي", publicRead: true, allowUserSubmit: true, allowAnonSubmit: true, autoApprove: false, active: true, sortOrder: 30 },
 ];
 const DEFAULT_CATEGORY_RULES = [
   [/صيدلي|دواء|ادويه|علاج|نوبتج/, "pharmacies"], [/مستشف|عياد|دكتور|طبيب|اسنان|عظام|باطن|اطفال/, "clinics"],
@@ -701,7 +702,7 @@ function parseGenericDoc(doc, fallbackSection = "") {
     price: d.price === null || d.price === undefined ? "" : String(d.price).trim(), priceValue: toFinite(d.priceValue) ?? parsedP.priceValue, unit: String(d.unit || parsedP.unit || "").trim(),
     imageUrl: sanitizeHttps(d.imageUrl || d.image_url || ""), linkUrl: sanitizeHttps(d.linkUrl || d.link_url || ""),
     lat: okCoords ? lat : null, lng: okCoords ? lng : null, tags: parseStringList(d.tags, 20, 40),
-    status: String(d.status || "approved").trim(), active: d.active !== false, pinned: d.pinned === true, sortOrder: sortNum !== null ? Math.round(sortNum) : 100,
+    status: String(d.status || (fallbackSection === "city_reports" ? "open" : "approved")).trim(), active: d.active !== false, pinned: d.pinned === true, sortOrder: sortNum !== null ? Math.round(sortNum) : 100,
     expiresAt: d.expiresAt || null, ownerUid: String(d.ownerUid || d.uid || "").trim(), adminNote: String(d.adminNote || "").trim(),
     extra: d.extra && typeof d.extra === "object" && !Array.isArray(d.extra) ? d.extra : {}, createdAt: d.createdAt || null, updatedAt: d.updatedAt || null, updatedBy: String(d.updatedBy || "").trim(),
   };
@@ -743,15 +744,24 @@ async function handleSectionAction(action, body, env, idToken, cfg) {
   if (!section) return jsonRes({ ok: false, reply_ar: "اسم القسم (section) غير صالح." }, 400);
   const isLegacy = LEGACY_SECTIONS.has(section), targetCol = isLegacy ? section : SECTIONS_COLLECTION, now = new Date().toISOString();
   if (action === "list_items") {
-    if (section === "city_reports") return jsonRes({ ok: false, reply_ar: "هذا القسم خاص بالإدارة فقط." }, 403);
     if (!isLegacy && !isAll) {
       const secCfg = cfg.customSections.find((s) => s.key === section);
       if (secCfg && secCfg.publicRead === false) return jsonRes({ ok: false, reply_ar: "هذا القسم خاص بالإدارة فقط." }, 403);
     }
     const cat = normalizeSlug(body?.category);
-    const res = isLegacy ? await runCollectionQuery(env, idToken, targetCol, null, null, 100, (d) => parseGenericDoc(d, section)) : await loadPublicSectionsData(env, idToken, cfg, false);
+    const res = section === "city_reports"
+      ? await runCollectionQuery(env, idToken, targetCol, "status", [...PUBLIC_REPORT_STATUSES], 100, (d) => parseGenericDoc(d, section))
+      : isLegacy
+        ? await runCollectionQuery(env, idToken, targetCol, null, null, 100, (d) => parseGenericDoc(d, section))
+        : await loadPublicSectionsData(env, idToken, cfg, false);
     if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل بيانات القسم حالياً." }, 502);
-    const items = sortGeneric(res.items.filter((x) => (isLegacy || isAll || x.section === section) && x.active && !isExpired(x.expiresAt) && (!cat || cat === "all" || x.category === cat)));
+    const isStatusAllowed = (x) => {
+      const st = String(x.status || "").toLowerCase();
+      return section === "city_reports" ? PUBLIC_REPORT_STATUSES.has(st) : st === "approved";
+    };
+    const items = sortGeneric(
+      res.items.filter((x) => (isLegacy || isAll || x.section === section) && x.active && !isExpired(x.expiresAt) && isStatusAllowed(x) && (!cat || cat === "all" || x.category === cat))
+    ).map(({ ownerUid, updatedBy, ...pub }) => pub);
     return jsonRes({ ok: true, section, count: items.length, items });
   }
   if (action === "submit_item") {
@@ -765,7 +775,7 @@ async function handleSectionAction(action, body, env, idToken, cfg) {
     if (!allowAnon && !user.isGoogle) return jsonRes({ ok: false, reply_ar: "الإضافة في هذا القسم تتطلب تسجيل الدخول بجوجل." }, 403);
     const fields = buildGenericPatch(body, section, isLegacy, true);
     if (!fields.title && !fields.body && !fields.details && !fields.message && !fields.bloodType) return jsonRes({ ok: false, reply_ar: "أدخل محتوى المشاركة أولاً." }, 400);
-    Object.assign(fields, { status: section === "city_reports" ? "open" : secCfg?.autoApprove ? "approved" : "pending", active: true, pinned: false, sortOrder: 100, ownerUid: user.uid, uid: user.uid, createdAt: now, updatedAt: now });
+    Object.assign(fields, { status: secCfg?.autoApprove ? "approved" : section === "city_reports" ? "open" : "pending", active: true, pinned: false, sortOrder: 100, ownerUid: user.uid, uid: user.uid, createdAt: now, updatedAt: now });
     const created = await fsDocRequest(`${fsBaseUrl(env)}/${targetCol}`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` }, body: JSON.stringify({ fields: encodeFields(fields) }) }, "section submit", (d) => parseGenericDoc(d, section));
     if (!created.doc) return jsonRes({ ok: false, error: created.error, reply_ar: "تعذّر حفظ المشاركة." }, created.status === 403 ? 403 : 502);
     if (fields.status === "approved") invalidateSectionsCache();
@@ -874,7 +884,7 @@ async function loadApprovedServices(env, idToken, bypassCache, cfg) {
 async function runCollectionQuery(env, idToken, collectionId, fieldPath, stringVal, limit, parser) {
   const headers = { "Content-Type": "application/json" }; if (idToken) headers.Authorization = `Bearer ${idToken}`;
   const structuredQuery = { from: [{ collectionId }], limit: Math.min(Math.max(Number(limit) || 100, 1), 1000) };
-  if (fieldPath) structuredQuery.where = { fieldFilter: { field: { fieldPath }, op: "EQUAL", value: { stringValue: String(stringVal) } } };
+  if (fieldPath) structuredQuery.where = Array.isArray(stringVal) ? { fieldFilter: { field: { fieldPath }, op: "IN", value: { arrayValue: { values: stringVal.map((v) => ({ stringValue: String(v) })) } } } } : { fieldFilter: { field: { fieldPath }, op: "EQUAL", value: { stringValue: String(stringVal) } } };
   try {
     const res = await fetchWithTimeout(`${fsBaseUrl(env)}:runQuery`, { method: "POST", headers, body: JSON.stringify({ structuredQuery }) }, 9000);
     if (!res.ok) { const raw = await res.text(); console.error(`Firestore ${collectionId} query error:`, res.status, raw); return { items: [], status: res.status, error: parseGoogleError(raw) }; }
