@@ -1,6 +1,6 @@
 const GEMINI_API_KEY = "";
 const WORKER_MODE = "dynamic-expandable-v4";
-const WORKER_BUILD = "2026-12-19-r3";
+const WORKER_BUILD = "2026-12-19-r4";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -244,13 +244,15 @@ export default {
     if (hasAiKey && hasAiModel) {
       const aiReply = await replyWithGemini(env, query, history, publicMatched, intents, svcRes.items.length, marketPrices, sectionItems, cfg);
       if (aiReply) {
-        const chosen = publicMatched.length > 0 ? publicMatched[aiReply.bestIndex] || publicMatched[0] : null;
-        const chosenSec = !chosen ? sectionItems.find((x) => hasCoords(x)) || null : null;
+        const isPureChat = aiReply.isChat === true;
+        const chosen = !isPureChat && publicMatched.length > 0 && aiReply.bestIndex >= 0 ? publicMatched[aiReply.bestIndex] || publicMatched[0] : null;
+        const chosenSec = !isPureChat && !chosen ? sectionItems.find((x) => hasCoords(x)) || null : null;
         const navTarget = chosen && hasCoords(chosen) ? chosen : chosenSec;
         return jsonRes({
           reply_ar: sanitizeSpeech(aiReply.reply_ar), lat: navTarget ? navTarget.lat : null, lng: navTarget ? navTarget.lng : null,
-          places: publicMatched, market_prices: marketPrices, section_items: sectionItems, best_index: chosen ? aiReply.bestIndex : undefined,
-          source: chosen ? "firestore" : sectionItems.length > 0 ? "sections_data" : marketPrices.length > 0 ? "market_prices" : "gemini",
+          places: isPureChat ? [] : publicMatched, market_prices: isPureChat ? [] : marketPrices, section_items: isPureChat ? [] : sectionItems,
+          best_index: chosen ? aiReply.bestIndex : undefined,
+          source: isPureChat ? "gemini" : chosen ? "firestore" : sectionItems.length > 0 ? "sections_data" : marketPrices.length > 0 ? "market_prices" : "gemini",
         });
       }
     }
@@ -1108,32 +1110,34 @@ async function replyWithGemini(env, query, history, candidates, intents, totalCo
     delivery: c.hasDelivery === true ? "متاح توصيل" : c.hasDelivery === false ? "لا يوجد توصيل" : "غير محدد",
     description: c.description, products: (c.matchedProducts || c.products || []).slice(0, 12).map((p) => ({ name: p.name, price_egp: p.price, unit: p.unit, available: p.available })),
   })) : [];
+  const svcLabels = (cfg?.serviceCategories || []).filter((c) => c.active !== false && c.key !== "all").map((c) => c.label);
+  const customLabels = (cfg?.customSections || []).filter((c) => c.active !== false && c.publicRead !== false).map((c) => c.label);
+  const appSectionsLine = `أقسام الدليل المتاحة في التطبيق: ${svcLabels.join("، ")}. وأقسام وخدمات إضافية: ${[...customLabels, "بورصة وأسعار اليوم", "مواقيت الصلاة", "أرقام الطوارئ الفورية"].join("، ")}.`;
   const hint = cfg?.assistantSystemHint ? ` ${cfg.assistantSystemHint}` : "";
-  const who = `أنت مساعد ${cfg?.appName || "شبرامنت لايف"} الصوتي (${cfg?.cityName || "شبرامنت، أبو النمرس، الجيزة"}). أجب باللهجة المصرية المهذبة في 1 إلى 3 جمل قصيرة واضحة للنطق الصوتي بدون إيموجي أو ماركداون.`;
-  const emptyGuidance = intents.wantsReports
-    ? "المستخدم يسأل عن البلاغات أو الشكاوى، ولا توجد بلاغات معتمدة مسجلة حالياً تطابق سؤاله. وضّح ذلك بلطف وأخبره أنه يمكنه إرسال بلاغ جديد من زر البلاغات في التطبيق."
-    : intents.wantsAlerts
-      ? "المستخدم يسأل عن التنبيهات العاجلة، ولا توجد تنبيهات مسجلة حالياً في شبرامنت. وضّح ذلك بلطف."
-      : intents.wantsBlood
-        ? "المستخدم يسأل عن نداءات التبرع بالدم، ولا توجد نداءات عاجلة مسجلة حالياً. وضّح ذلك بلطف."
-        : `إجمالي الأنشطة المعتمدة حالياً هو ${totalCount}. لم يتم العثور على نتيجة مطابقة تماماً في الدليل. وضّح أنه غير مسجل حالياً واقترح على صاحب المحل تسجيل الدخول بجوجل وإضافة نشاطه، ولا تخترع أي محل أو سعر أو رقم.`;
-  const sys = hasPlaces || hasPrices || hasSec
-    ? `${who} اعتمد حصرياً على البيانات المرفقة (الأنشطة، البورصة، البلاغات المعتمدة، التنبيهات، نداءات الدم، وأقسام التطبيق) ولا تخترع أي سعر أو رقم هاتف أو عنوان أو بلاغ أو حالة توثيق. اذكر إن كان النشاط موثقاً من الإدارة إذا كانت القيمة 'موثق من الإدارة' فقط. ` +
-      (intents.wantsReports ? "المستخدم يسأل عن البلاغات أو المشاكل بالبلد، اذكر البلاغات المعتمدة المرفقة بوضوح (النوع والعنوان والمكان وحالته ورد الإدارة إن وجد). " : "") +
-      (intents.wantsAlerts ? "المستخدم يسأل عن التنبيهات أو الإعلانات، اذكر التنبيهات المرفقة بوضوح. " : "") +
-      (intents.wantsBlood ? "المستخدم يسأل عن التبرع بالدم، اذكر الفصيلة والمكان والرقم من النداءات المرفقة بوضوح. " : "") +
-      (intents.wantsPrice ? "المستخدم يسأل عن الأسعار، قارن الأسعار المذكورة بوضوح واذكر أرخص خيار متاح أو سعر البورصة المسجل. " : "") +
-      (intents.wantsOpen ? "أبرز المحلات المفتوحة أولاً. " : "") + (intents.wantsDelivery ? "اذكر إن كان التوصيل متاحاً أم لا حسب البيانات فقط. " : "") + hint + ' أرجع JSON فقط: {"reply_ar":"النص","best_index":0}'
-    : `${who} ${emptyGuidance}${hint} أرجع JSON فقط: {"reply_ar":"النص","best_index":0}`;
+  const who = `أنت المساعد الذكي والصوتي لتطبيق ${cfg?.appName || "شبرامنت لايف"} (${cfg?.cityName || "شبرامنت، أبو النمرس، الجيزة"}). أجب باللهجة المصرية الودودة والمهذبة في 1 إلى 4 جمل واضحة ومناسبة للنطق الصوتي بدون إيموجي أو ماركداون. راعِ سياق المحادثة السابق عند الإجابة عن أي سؤال متابعة.`;
+  const chatRule = "مهم جداً: أنت أيضاً رفيق دردشة ذكي! إذا كان كلام المستخدم دردشة عادية، تحية، سؤال معلومات عامة (مثل أسئلة عن شبرامنت أو مصر أو أي بلد أو مدينة أو تاريخ أو ثقافة أو نصيحة أو متابعة لسؤال عام سابق)، أو سؤالاً عن أقسام التطبيق ومميزاته: أجب عليه بشكل طبيعي ومفيد من معرفتك العامة ومن قائمة أقسام التطبيق، واجعل is_chat: true، ولا تقل أبداً إن النشاط غير مسجل في الدليل.";
+  const localRule = hasPlaces || hasPrices || hasSec
+    ? "أما إذا كان المستخدم يبحث عن نشاط أو محل أو خدمة أو منتج أو سعر أو بلاغ أو تنبيه أو تبرع بالدم داخل شبرامنت: فاعتمد حصرياً على البيانات المرفقة ولا تخترع أي محل أو سعر أو رقم هاتف أو عنوان أو بلاغ أو حالة توثيق. اذكر إن كان النشاط موثقاً من الإدارة إذا كانت القيمة 'موثق من الإدارة' فقط، واجعل is_chat: false. " +
+      (intents.wantsReports ? "إذا كان يسأل عن البلاغات أو المشاكل بالبلد، اذكر البلاغات المعتمدة المرفقة بوضوح (النوع والعنوان والمكان وحالته ورد الإدارة إن وجد). " : "") +
+      (intents.wantsAlerts ? "إذا كان يسأل عن التنبيهات أو الإعلانات، اذكر التنبيهات المرفقة بوضوح. " : "") +
+      (intents.wantsBlood ? "إذا كان يسأل عن التبرع بالدم، اذكر الفصيلة والمكان والرقم من النداءات المرفقة بوضوح. " : "") +
+      (intents.wantsPrice ? "إذا كان يسأل عن الأسعار، قارن الأسعار المذكورة بوضوح واذكر أرخص خيار متاح أو سعر البورصة المسجل. " : "") +
+      (intents.wantsOpen ? "أبرز المحلات المفتوحة أولاً. " : "") + (intents.wantsDelivery ? "اذكر إن كان التوصيل متاحاً أم لا حسب البيانات فقط. " : "")
+    : `أما فقط إذا كان المستخدم يبحث تحديداً عن محل أو عيادة أو صيدلية أو صنايعي أو منتج أو سعر محدد في شبرامنت (أو عن بلاغ/تنبيه/تبرع بالدم) ولم توجد بيانات مطابقة مرفقة: فوضّح بلطف أنه غير مسجل حالياً (إجمالي الأنشطة المعتمدة حالياً ${totalCount}) واقترح تسجيل الدخول بجوجل لإضافته أو استخدام زر البلاغات، ولا تخترع أبداً أي محل أو رقم هاتف أو سعر، واجعل is_chat: false.`;
+  const sys = `${who} ${chatRule} ${localRule}${hint} أرجع JSON فقط بهذا الشكل: {"reply_ar":"النص","best_index":0,"is_chat":false}`;
   const histText = history.map((m) => `${m.role}: ${m.text}`).join("\n");
-  const userPrompt = (histText ? `سياق المحادثة السابق:\n${histText}\n\n` : "") + `سؤال المستخدم: ${query}` +
+  const userPrompt = `${appSectionsLine}\n` +
+    (histText ? `سياق المحادثة السابق:\n${histText}\n\n` : "") + `سؤال المستخدم: ${query}` +
     (hasPlaces ? `\nنتائج دليل الأنشطة: ${JSON.stringify(compact)}` : "") +
     (hasPrices ? `\nأسعار بورصة اليوم المسجلة: ${JSON.stringify(marketPrices)}` : "") +
     (hasSec ? `\nالبلاغات المعتمدة والتنبيهات ونداءات الدم وأقسام التطبيق المسجلة: ${JSON.stringify(sectionItems)}` : "");
-  const raw = await callGemini(env, sys, userPrompt, 0.2, 2048, cfg), parsed = parseJsonSafe(raw);
+  const temp = hasPlaces || hasPrices || hasSec ? 0.25 : 0.45;
+  const raw = await callGemini(env, sys, userPrompt, temp, 2048, cfg), parsed = parseJsonSafe(raw);
   if (parsed?.reply_ar && typeof parsed.reply_ar === "string") {
+    const isChat = Boolean(parsed.is_chat);
     const r = parsed.best_index !== undefined ? parsed.best_index : 0, numIdx = typeof r === "string" ? Number(r) : r;
-    return { reply_ar: parsed.reply_ar.trim(), bestIndex: hasPlaces && Number.isInteger(numIdx) && numIdx >= 0 && numIdx < candidates.length ? numIdx : 0 };
+    const validIdx = !isChat && hasPlaces && Number.isInteger(numIdx) && numIdx >= 0 && numIdx < candidates.length ? numIdx : (isChat ? -1 : 0);
+    return { reply_ar: parsed.reply_ar.trim(), bestIndex: validIdx, isChat };
   }
   return null;
 }
