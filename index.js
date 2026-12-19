@@ -1,6 +1,6 @@
 const GEMINI_API_KEY = "";
 const WORKER_MODE = "dynamic-expandable-v4";
-const WORKER_BUILD = "2026-12-19-r2";
+const WORKER_BUILD = "2026-12-19-r3";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -57,6 +57,7 @@ const MAX_IMAGE_BASE64_LEN = IMAGE_CHUNK_SIZE * MAX_IMAGE_CHUNKS;
 let servicesCache = { timestamp: 0, projectId: "", items: [] };
 let pricesCache = { timestamp: 0, projectId: "", items: [] };
 let sectionsCache = { timestamp: 0, projectId: "", items: [] };
+let legacySectionsCache = { timestamp: 0, projectId: "", reports: [], alerts: [], blood: [] };
 let configCache = { timestamp: 0, projectId: "", cfg: null, exists: false };
 
 const getAiKey = (env) => String(env.AI_API_KEY || GEMINI_API_KEY || "").trim();
@@ -90,7 +91,7 @@ const getAdminEmails = (env) => splitList(env.ADMIN_EMAILS, true);
 const isAdminUser = (env, u) => Boolean(u?.uid && (getAdminUids(env).includes(u.uid) || (u.isGoogle && u.emailVerified && u.email && getAdminEmails(env).includes(u.email))));
 const invalidateCache = () => { servicesCache = { timestamp: 0, projectId: "", items: [] }; };
 const invalidateMarketCache = () => { pricesCache = { timestamp: 0, projectId: "", items: [] }; };
-const invalidateSectionsCache = () => { sectionsCache = { timestamp: 0, projectId: "", items: [] }; };
+const invalidateSectionsCache = () => { sectionsCache = { timestamp: 0, projectId: "", items: [] }; legacySectionsCache = { timestamp: 0, projectId: "", reports: [], alerts: [], blood: [] }; };
 const invalidateConfigCache = () => { configCache = { timestamp: 0, projectId: "", cfg: null, exists: false }; };
 const normalizeAr = (t) => String(t || "").toLowerCase().replace(/[\u064B-\u065F\u0670]/g, "").replace(/[إأآا]/g, "ا").replace(/ة/g, "ه").replace(/[ىئ]/g, "ي").replace(/ؤ/g, "و").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
 const normalizeDigits = (s) => String(s || "").replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660)).replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0)).replace(/\u066B/g, ".").replace(/\u066C/g, ",");
@@ -207,26 +208,49 @@ export default {
     const intents = {
       wantsOpen: /مفتوح|شغال|دلوقتي|حالا|فاتح|نوبتج/.test(normQuery),
       wantsDelivery: /توصيل|دليفري|بيوصل|يوصل/.test(normQuery),
-      wantsPrice: /بكام|سعر|اسعار|ارخص|اغلي|تكلف/.test(normQuery) || extraPrice,
+      wantsPrice: /بكام|سعر|اسعار|ارخص|اغلي|تكلف|بورص/.test(normQuery) || extraPrice,
       wantsVerified: /موثق|معتمد|مضمون/.test(normQuery),
+      wantsReports: /بلاغ|شكو|شكاو|مشكل|عطل|اعطال|انقطاع|ماسور|مكسور|مضروب|صرف|قمام|زبال|انار|حفر/.test(normQuery),
+      wantsAlerts: /تنبيه|تحذير|اخبار|عاجل|اعلان|اشعار/.test(normQuery),
+      wantsBlood: /تبرع|فصيل|فصائل|بنك الدم|محتاج دم|عايز دم|دم /.test(normQuery) || /(?:^| )دم(?: |$)/.test(normQuery),
       category: categoryHint !== "all" ? categoryHint : inferCategory(query, cfg),
     };
-    const [svcRes, secRes, mpRes] = await Promise.all([
+    const [svcRes, secRes, legacyRes, mpRes] = await Promise.all([
       loadApprovedServices(env, idToken, false, cfg),
       loadPublicSectionsData(env, idToken, cfg, false),
-      intents.wantsPrice || /بورص|شكار|شيكار|طن/.test(normQuery) ? loadMarketPrices(env, idToken, { includeInactive: false }, cfg) : Promise.resolve({ items: [] }),
+      loadLegacyPublicSections(env, idToken, cfg, false),
+      loadMarketPrices(env, idToken, { includeInactive: false }, cfg),
     ]);
     const publicMatched = rankServices(svcRes.items, query, intents, cfg).map(toPublicPlace);
-    const marketPrices = scoreTextItems(mpRes.items, query, stopWords, (x) => `${x.item} ${x.unit} ${x.notes} ${x.category}`, 12, false).map((x) => ({ item: x.item, price: x.price, price_egp: x.priceValue, unit: x.unit, category: x.category, notes: x.notes }));
-    const sectionItems = scoreTextItems(secRes.items, query, stopWords, (x) => `${x.section} ${x.title} ${x.message} ${x.body} ${x.category} ${(x.tags || []).join(" ")}`, 6, true).map((x) => ({ id: x.id, section: x.section, title: x.title || x.message, body: x.body, price: x.price, phone: x.phone, address: x.address }));
+    const mpRequireHit = !(intents.wantsPrice || /بورص|شكار|شيكار|طن/.test(normQuery));
+    const marketPrices = scoreTextItems(mpRes.items, query, stopWords, (x) => `${x.item} ${x.unit} ${x.notes} ${x.category}`, 12, mpRequireHit).map((x) => ({ item: x.item, price: x.price, price_egp: x.priceValue, unit: x.unit, category: x.category, notes: x.notes }));
+    const allSectionPool = [...legacyRes.reports, ...legacyRes.alerts, ...legacyRes.blood, ...secRes.items];
+    if (cfg.announcement) {
+      allSectionPool.push({ id: "cfg_announcement", section: "city_alerts", title: "إعلان الإدارة", message: cfg.announcement, body: cfg.announcement, details: "", category: "general", type: "إعلان", bloodType: "", location: cfg.cityName, address: cfg.cityName, phone: "", whatsapp: "", price: "", unit: "", lat: null, lng: null, tags: ["اعلان", "تنبيه"], status: "approved", active: true, pinned: true, sortOrder: 0, adminNote: "", updatedAt: cfg.updatedAt });
+    }
+    const secLabelMap = buildSectionLabelMap(cfg);
+    const matchedSecs = scoreTextItems(allSectionPool, query, stopWords, (x) => sectionSearchText(x, secLabelMap), 8, true);
+    const mergedSecs = [];
+    const seenSec = new Set();
+    const pushSec = (x) => { const k = `${x.section}:${x.id}`; if (!seenSec.has(k) && mergedSecs.length < 8) { seenSec.add(k); mergedSecs.push(x); } };
+    for (const x of matchedSecs) pushSec(x);
+    if (intents.wantsReports) for (const r of legacyRes.reports.slice(0, 5)) pushSec(r);
+    if (intents.wantsAlerts) {
+      for (const a of legacyRes.alerts.slice(0, 4)) pushSec(a);
+      if (cfg.announcement) pushSec(allSectionPool[allSectionPool.length - 1]);
+    }
+    if (intents.wantsBlood) for (const b of legacyRes.blood.slice(0, 4)) pushSec(b);
+    const sectionItems = mergedSecs.map((x) => toAssistantSectionItem(x, secLabelMap));
     if (hasAiKey && hasAiModel) {
       const aiReply = await replyWithGemini(env, query, history, publicMatched, intents, svcRes.items.length, marketPrices, sectionItems, cfg);
       if (aiReply) {
         const chosen = publicMatched.length > 0 ? publicMatched[aiReply.bestIndex] || publicMatched[0] : null;
+        const chosenSec = !chosen ? sectionItems.find((x) => hasCoords(x)) || null : null;
+        const navTarget = chosen && hasCoords(chosen) ? chosen : chosenSec;
         return jsonRes({
-          reply_ar: sanitizeSpeech(aiReply.reply_ar), lat: chosen && hasCoords(chosen) ? chosen.lat : null, lng: chosen && hasCoords(chosen) ? chosen.lng : null,
+          reply_ar: sanitizeSpeech(aiReply.reply_ar), lat: navTarget ? navTarget.lat : null, lng: navTarget ? navTarget.lng : null,
           places: publicMatched, market_prices: marketPrices, section_items: sectionItems, best_index: chosen ? aiReply.bestIndex : undefined,
-          source: chosen ? "firestore" : marketPrices.length > 0 ? "market_prices" : sectionItems.length > 0 ? "sections_data" : "gemini",
+          source: chosen ? "firestore" : sectionItems.length > 0 ? "sections_data" : marketPrices.length > 0 ? "market_prices" : "gemini",
         });
       }
     }
@@ -238,8 +262,11 @@ export default {
       if (first.phone) reply += `، الهاتف: ${first.phone}`;
       return jsonRes({ reply_ar: `${reply}.`, lat: hasCoords(first) ? first.lat : null, lng: hasCoords(first) ? first.lng : null, places: publicMatched, market_prices: marketPrices, section_items: sectionItems, best_index: 0, source: "firestore" });
     }
+    if (sectionItems.length > 0) {
+      const firstSec = sectionItems.find((x) => hasCoords(x)) || null;
+      return jsonRes({ reply_ar: `المسجل حالياً في التطبيق: ${sectionItems.slice(0, 2).map((s) => `${s.section_label}: ${s.title}${s.address ? ` (${s.address})` : ""}`).join("، ")}.`, lat: firstSec ? firstSec.lat : null, lng: firstSec ? firstSec.lng : null, places: [], market_prices: marketPrices, section_items: sectionItems, source: "sections_data" });
+    }
     if (marketPrices.length > 0) return jsonRes({ reply_ar: `حسب بورصة الأسعار المسجلة حالياً: ${marketPrices.slice(0, 3).map((m) => `${m.item}: ${m.price}`).join("، ")}.`, lat: null, lng: null, places: [], market_prices: marketPrices, section_items: sectionItems, source: "market_prices" });
-    if (sectionItems.length > 0) return jsonRes({ reply_ar: `المسجل حالياً في التطبيق: ${sectionItems.slice(0, 2).map((s) => s.title || s.body).join("، ")}.`, lat: null, lng: null, places: [], market_prices: [], section_items: sectionItems, source: "sections_data" });
     return jsonRes({ reply_ar: "حصل تأخير مؤقت في الرد، جرّب تسأل تاني كمان ثانية.", lat: null, lng: null, places: [] });
   },
 };
@@ -349,10 +376,11 @@ async function handleServeImage(rawId, env, request, ctx) {
 async function handleDiag(env, fbKey, requireAuthPublic) {
   const aiKey = getAiKey(env), cfgRes = await loadAppConfig(env, "", true), cfg = cfgRes.cfg, aiInfo = getAiModelInfo(env, cfg), imgProvider = getImageProvider(env);
   const hasCloudinary = imgProvider === "cloudinary_signed" || imgProvider === "cloudinary_unsigned";
-  const [fsDiag, mpDiag, secDiag] = await Promise.all([
+  const [fsDiag, mpDiag, secDiag, legDiag] = await Promise.all([
     loadApprovedServices(env, "", true, cfg),
     loadMarketPrices(env, "", { bypassCache: true, includeInactive: false }, cfg),
     loadPublicSectionsData(env, "", cfg, true),
+    loadLegacyPublicSections(env, "", cfg, true),
   ]);
   let aiStatus = "skipped", aiReplyPreview = null, aiError = null;
   if (!aiKey || !aiInfo.model) aiStatus = "missing_key_or_model";
@@ -371,6 +399,7 @@ async function handleDiag(env, fbKey, requireAuthPublic) {
     firestore_http_status: fsDiag.status, approved_services_count: fsDiag.items.length, verified_services_count: fsDiag.items.filter((x) => x.verified).length, firestore_error: fsDiag.error || null, sample_service: fsDiag.items[0]?.name || null,
     market_prices_http_status: mpDiag.status, market_prices_count: mpDiag.items.length, market_prices_error: mpDiag.error || null,
     sections_data_http_status: secDiag.status, sections_data_count: secDiag.items.length, sections_data_error: secDiag.error || null,
+    approved_reports_count: legDiag.reports.length, active_alerts_count: legDiag.alerts.length, blood_requests_count: legDiag.blood.length, reports_error: legDiag.reportsError || null,
     has_firebase_web_api_key: Boolean(fbKey), has_image_storage: true, image_provider: imgProvider, imgbb_configured: Boolean(getImgbbKey(env)), cloudinary_configured: hasCloudinary,
     has_admin_config: getAdminUids(env).length > 0 || getAdminEmails(env).length > 0, auth_enforced_public: requireAuthPublic,
   });
@@ -738,6 +767,54 @@ async function loadPublicSectionsData(env, idToken, cfg, bypassCache) {
   return { items: active, status: res.status, error: "" };
 }
 const sortGeneric = (list) => [...list].sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.sortOrder - b.sortOrder || String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")));
+const REPORT_STATUS_AR = { approved: "بلاغ معتمد", in_progress: "قيد المتابعة", resolved: "تم الحل", open: "مفتوح", pending: "قيد المراجعة" };
+function buildSectionLabelMap(cfg) {
+  const m = {
+    city_reports: "بلاغ مواطن بلاغات شكاوى شكوى مشاكل اعطال انقطاع",
+    city_alerts: "تنبيه عاجل تنبيهات تحذير اخبار اعلان",
+    blood_requests: "نداء تبرع بالدم فصيلة دم",
+  };
+  for (const s of (cfg?.customSections || [])) {
+    if (s?.key) m[s.key] = `${m[s.key] || ""} ${s.label || ""} ${s.description || ""}`.trim();
+  }
+  return m;
+}
+function sectionSearchText(x, labelMap) {
+  const secKw = labelMap[x.section] || x.section;
+  const stAr = REPORT_STATUS_AR[String(x.status || "").toLowerCase()] || "";
+  return `${secKw} ${stAr} ${x.title} ${x.message} ${x.body} ${x.details} ${x.type} ${x.bloodType} ${x.location} ${x.address} ${x.adminNote} ${x.category} ${(x.tags || []).join(" ")}`;
+}
+function toAssistantSectionItem(x, labelMap) {
+  const shortLabel = x.section === "city_reports" ? "بلاغ مواطن" : x.section === "city_alerts" ? "تنبيه عاجل" : x.section === "blood_requests" ? "نداء تبرع بالدم" : (labelMap[x.section] || x.section).split(" ")[0];
+  const stLower = String(x.status || "").toLowerCase();
+  return {
+    id: x.id, section: x.section, section_label: shortLabel,
+    status: x.status, status_ar: REPORT_STATUS_AR[stLower] || x.status,
+    type: x.type || "", title: x.title || x.message || (x.bloodType ? `فصيلة ${x.bloodType}` : x.type || "عنصر"),
+    body: x.details || x.body || "", bloodType: x.bloodType || "",
+    address: x.address || x.location || "", phone: x.phone || "", price: x.price || "",
+    adminNote: x.adminNote || "", lat: hasCoords(x) ? x.lat : null, lng: hasCoords(x) ? x.lng : null,
+    updatedAt: x.updatedAt || x.createdAt || null,
+  };
+}
+async function loadLegacyPublicSections(env, idToken, cfg, bypassCache) {
+  const projectId = getProjectId(env), now = Date.now(), ttl = cfg?.cacheTtlMs || DEFAULT_CACHE_TTL_MS;
+  if (!bypassCache && legacySectionsCache.projectId === projectId && now - legacySectionsCache.timestamp < ttl) {
+    return { reports: legacySectionsCache.reports, alerts: legacySectionsCache.alerts, blood: legacySectionsCache.blood, reportsError: "" };
+  }
+  const [repRes, alertRes, bloodRes] = await Promise.all([
+    runCollectionQuery(env, idToken, "city_reports", "status", [...PUBLIC_REPORT_STATUSES], 50, (d) => parseGenericDoc(d, "city_reports")),
+    runCollectionQuery(env, idToken, "city_alerts", null, null, 30, (d) => parseGenericDoc(d, "city_alerts")),
+    runCollectionQuery(env, idToken, "blood_requests", null, null, 30, (d) => parseGenericDoc(d, "blood_requests")),
+  ]);
+  const reports = sortGeneric((repRes.items || []).filter((x) => x.active && !isExpired(x.expiresAt) && PUBLIC_REPORT_STATUSES.has(String(x.status || "").toLowerCase())));
+  const alerts = sortGeneric((alertRes.items || []).filter((x) => x.active && !isExpired(x.expiresAt) && String(x.status || "").toLowerCase() === "approved"));
+  const blood = sortGeneric((bloodRes.items || []).filter((x) => x.active && !isExpired(x.expiresAt) && String(x.status || "").toLowerCase() === "approved"));
+  if (!repRes.error && !alertRes.error && !bloodRes.error) {
+    legacySectionsCache = { timestamp: now, projectId, reports, alerts, blood };
+  }
+  return { reports, alerts, blood, reportsError: repRes.error || "" };
+}
 
 async function handleSectionAction(action, body, env, idToken, cfg) {
   const rawSec = String(body?.section || "").trim().toLowerCase(), isAll = rawSec === "all", section = isAll ? "all" : normalizeSlug(rawSec);
@@ -977,12 +1054,19 @@ function encodeFirestoreValue(val) {
   return { nullValue: null };
 }
 
+function stemAr(tok) {
+  let s = tok;
+  if (s.length > 4 && (s.startsWith("وال") || s.startsWith("بال") || s.startsWith("لل"))) s = s.slice(s.startsWith("لل") ? 2 : 3);
+  else if (s.length > 3 && s.startsWith("ال")) s = s.slice(2);
+  else if (s.length > 4 && (s.startsWith("و") || s.startsWith("ب") || s.startsWith("ل"))) s = s.slice(1);
+  return s;
+}
 function scoreTextItems(items, query, stopWords, textFn, limit, requireHit) {
   if (!Array.isArray(items) || items.length === 0) return [];
   const tokens = normalizeAr(query).split(" ").filter((t) => t.length >= 2 && !stopWords.has(t));
   const scored = items.map((entry) => {
     const hay = normalizeAr(textFn(entry)); let score = 0;
-    for (const tok of tokens) { const stem = tok.length > 3 && tok.startsWith("ال") ? tok.slice(2) : tok; if (hay.includes(tok) || (stem.length >= 3 && hay.includes(stem))) score += 10; }
+    for (const tok of tokens) { const stem = stemAr(tok); if (hay.includes(tok) || (stem.length >= 3 && hay.includes(stem))) score += 10; }
     return { entry, score };
   });
   const hits = scored.filter((x) => x.score > 0).sort((a, b) => b.score - a.score).map((x) => x.entry);
@@ -1026,16 +1110,26 @@ async function replyWithGemini(env, query, history, candidates, intents, totalCo
   })) : [];
   const hint = cfg?.assistantSystemHint ? ` ${cfg.assistantSystemHint}` : "";
   const who = `أنت مساعد ${cfg?.appName || "شبرامنت لايف"} الصوتي (${cfg?.cityName || "شبرامنت، أبو النمرس، الجيزة"}). أجب باللهجة المصرية المهذبة في 1 إلى 3 جمل قصيرة واضحة للنطق الصوتي بدون إيموجي أو ماركداون.`;
+  const emptyGuidance = intents.wantsReports
+    ? "المستخدم يسأل عن البلاغات أو الشكاوى، ولا توجد بلاغات معتمدة مسجلة حالياً تطابق سؤاله. وضّح ذلك بلطف وأخبره أنه يمكنه إرسال بلاغ جديد من زر البلاغات في التطبيق."
+    : intents.wantsAlerts
+      ? "المستخدم يسأل عن التنبيهات العاجلة، ولا توجد تنبيهات مسجلة حالياً في شبرامنت. وضّح ذلك بلطف."
+      : intents.wantsBlood
+        ? "المستخدم يسأل عن نداءات التبرع بالدم، ولا توجد نداءات عاجلة مسجلة حالياً. وضّح ذلك بلطف."
+        : `إجمالي الأنشطة المعتمدة حالياً هو ${totalCount}. لم يتم العثور على نتيجة مطابقة تماماً في الدليل. وضّح أنه غير مسجل حالياً واقترح على صاحب المحل تسجيل الدخول بجوجل وإضافة نشاطه، ولا تخترع أي محل أو سعر أو رقم.`;
   const sys = hasPlaces || hasPrices || hasSec
-    ? `${who} اعتمد حصرياً على البيانات المرفقة ولا تخترع أي سعر أو رقم هاتف أو عنوان أو حالة توثيق. اذكر إن كان النشاط موثقاً من الإدارة إذا كانت القيمة 'موثق من الإدارة' فقط. ` +
+    ? `${who} اعتمد حصرياً على البيانات المرفقة (الأنشطة، البورصة، البلاغات المعتمدة، التنبيهات، نداءات الدم، وأقسام التطبيق) ولا تخترع أي سعر أو رقم هاتف أو عنوان أو بلاغ أو حالة توثيق. اذكر إن كان النشاط موثقاً من الإدارة إذا كانت القيمة 'موثق من الإدارة' فقط. ` +
+      (intents.wantsReports ? "المستخدم يسأل عن البلاغات أو المشاكل بالبلد، اذكر البلاغات المعتمدة المرفقة بوضوح (النوع والعنوان والمكان وحالته ورد الإدارة إن وجد). " : "") +
+      (intents.wantsAlerts ? "المستخدم يسأل عن التنبيهات أو الإعلانات، اذكر التنبيهات المرفقة بوضوح. " : "") +
+      (intents.wantsBlood ? "المستخدم يسأل عن التبرع بالدم، اذكر الفصيلة والمكان والرقم من النداءات المرفقة بوضوح. " : "") +
       (intents.wantsPrice ? "المستخدم يسأل عن الأسعار، قارن الأسعار المذكورة بوضوح واذكر أرخص خيار متاح أو سعر البورصة المسجل. " : "") +
       (intents.wantsOpen ? "أبرز المحلات المفتوحة أولاً. " : "") + (intents.wantsDelivery ? "اذكر إن كان التوصيل متاحاً أم لا حسب البيانات فقط. " : "") + hint + ' أرجع JSON فقط: {"reply_ar":"النص","best_index":0}'
-    : `${who} إجمالي الأنشطة المعتمدة حالياً هو ${totalCount}. لم يتم العثور على نتيجة مطابقة تماماً في الدليل. وضّح أنه غير مسجل حالياً واقترح على صاحب المحل تسجيل الدخول بجوجل وإضافة نشاطه، ولا تخترع أي محل أو سعر أو رقم.${hint} أرجع JSON فقط: {"reply_ar":"النص","best_index":0}`;
+    : `${who} ${emptyGuidance}${hint} أرجع JSON فقط: {"reply_ar":"النص","best_index":0}`;
   const histText = history.map((m) => `${m.role}: ${m.text}`).join("\n");
   const userPrompt = (histText ? `سياق المحادثة السابق:\n${histText}\n\n` : "") + `سؤال المستخدم: ${query}` +
     (hasPlaces ? `\nنتائج دليل الأنشطة: ${JSON.stringify(compact)}` : "") +
     (hasPrices ? `\nأسعار بورصة اليوم المسجلة: ${JSON.stringify(marketPrices)}` : "") +
-    (hasSec ? `\nمشاركات وأقسام التطبيق المسجلة: ${JSON.stringify(sectionItems)}` : "");
+    (hasSec ? `\nالبلاغات المعتمدة والتنبيهات ونداءات الدم وأقسام التطبيق المسجلة: ${JSON.stringify(sectionItems)}` : "");
   const raw = await callGemini(env, sys, userPrompt, 0.2, 2048, cfg), parsed = parseJsonSafe(raw);
   if (parsed?.reply_ar && typeof parsed.reply_ar === "string") {
     const r = parsed.best_index !== undefined ? parsed.best_index : 0, numIdx = typeof r === "string" ? Number(r) : r;
