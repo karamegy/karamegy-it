@@ -1,6 +1,6 @@
 const GEMINI_API_KEY = "";
-const WORKER_MODE = "dynamic-expandable-v4";
-const WORKER_BUILD = "2026-12-19-r4";
+const WORKER_MODE = "dynamic-expandable-v5";
+const WORKER_BUILD = "2026-12-20-r5";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -9,6 +9,10 @@ const MARKET_COLLECTION = "market_prices";
 const CONFIG_COLLECTION = "app_config";
 const CONFIG_DOC_ID = "main";
 const SECTIONS_COLLECTION = "sections_data";
+const ADMINS_COLLECTION = "admins";
+const STAFF_ADMIN_ACTIONS = new Set(["admin_list_staff", "admin_save_staff", "admin_delete_staff"]);
+const PERMISSION_KEYS = ["businesses", "reports", "market", "alerts", "blood", "sections", "config", "delete"];
+const EMAIL_ID_RE = /^[^\s/@]+@[^\s/@]+\.[^\s/@]+$/;
 const LEGACY_SECTIONS = new Set(["city_alerts", "blood_requests", "city_reports"]);
 const PUBLIC_REPORT_STATUSES = new Set(["approved", "in_progress", "resolved"]);
 const CORS_HEADERS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization" };
@@ -88,7 +92,58 @@ async function sha1Hex(text) {
 const splitList = (v, lower = false) => String(v || "").split(/[,\s]+/).map((s) => (lower ? s.trim().toLowerCase() : s.trim())).filter(Boolean);
 const getAdminUids = (env) => splitList(env.ADMIN_UIDS);
 const getAdminEmails = (env) => splitList(env.ADMIN_EMAILS, true);
-const isAdminUser = (env, u) => Boolean(u?.uid && (getAdminUids(env).includes(u.uid) || (u.isGoogle && u.emailVerified && u.email && getAdminEmails(env).includes(u.email))));
+const isSuperAdminUser = (env, u) => Boolean(u?.uid && (getAdminUids(env).includes(u.uid) || (u.isGoogle && u.emailVerified && u.email && getAdminEmails(env).includes(u.email))));
+const isValidAdminId = (id) => { const s = String(id || "").trim(); return isValidId(s) || EMAIL_ID_RE.test(s.toLowerCase()); };
+const makeAllPerms = (val = true, staff = val) => ({ businesses: val, reports: val, market: val, alerts: val, blood: val, sections: val, config: val, delete: val, staff });
+const defaultModeratorPerms = () => ({ businesses: true, reports: true, market: true, alerts: true, blood: true, sections: false, config: false, delete: false, staff: false });
+function sanitizePermissions(raw, isSuper = false) {
+  if (isSuper) return makeAllPerms(true, true);
+  const srcObj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : defaultModeratorPerms();
+  const out = { staff: false };
+  for (const k of PERMISSION_KEYS) out[k] = Boolean(srcObj[k]);
+  return out;
+}
+function parseAdminDoc(doc) {
+  if (!doc?.fields) return null;
+  const fullName = String(doc.name || ""), d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
+  const id = fullName.includes("/") ? fullName.split("/").pop() : "";
+  if (!id) return null;
+  const role = String(d.role || "moderator").trim() === "super_admin" ? "super_admin" : "moderator";
+  const isSuper = role === "super_admin";
+  return {
+    id, name: String(d.name || d.label || "").trim(), email: String(d.email || "").trim().toLowerCase(),
+    uid: String(d.uid || "").trim(), role, active: d.active !== false,
+    permissions: sanitizePermissions(d.permissions, isSuper),
+    notes: String(d.notes || "").trim(),
+    createdAt: d.createdAt || null, updatedAt: d.updatedAt || null,
+    updatedBy: String(d.updatedBy || "").trim(), updatedByEmail: String(d.updatedByEmail || "").trim(),
+  };
+}
+async function resolveAdminAccess(env, user, idToken) {
+  if (!user?.uid) return { isAdmin: false, isSuperAdmin: false, role: "user", permissions: makeAllPerms(false, false), adminDocId: "", label: "" };
+  if (isSuperAdminUser(env, user)) {
+    return { isAdmin: true, isSuperAdmin: true, role: "super_admin", permissions: makeAllPerms(true, true), adminDocId: user.uid, label: user.displayName || "المدير العام" };
+  }
+  if (!user.isGoogle || !idToken) {
+    return { isAdmin: false, isSuperAdmin: false, role: "user", permissions: makeAllPerms(false, false), adminDocId: "", label: "" };
+  }
+  const candidates = [user.uid];
+  if (user.emailVerified && user.email) candidates.push(user.email.toLowerCase());
+  for (const docId of candidates) {
+    const res = await fsDocRequest(`${fsBaseUrl(env)}/${ADMINS_COLLECTION}/${encodeURIComponent(docId)}`, { headers: { Authorization: `Bearer ${idToken}` } }, "admin lookup", parseAdminDoc);
+    if (res.doc && res.doc.active !== false) {
+      const isSuper = res.doc.role === "super_admin";
+      return {
+        isAdmin: true, isSuperAdmin: isSuper, role: res.doc.role,
+        permissions: sanitizePermissions(res.doc.permissions, isSuper),
+        adminDocId: res.doc.id, label: res.doc.name || user.displayName || user.email || "مشرف",
+      };
+    }
+  }
+  return { isAdmin: false, isSuperAdmin: false, role: "user", permissions: makeAllPerms(false, false), adminDocId: "", label: "" };
+}
+const hasPerm = (access, perm) => Boolean(access?.isAdmin && (access.isSuperAdmin || !perm || access.permissions?.[perm] === true));
+const sectionRequiredPerm = (sec) => sec === "city_reports" ? "reports" : sec === "city_alerts" ? "alerts" : sec === "blood_requests" ? "blood" : "sections";
 const invalidateCache = () => { servicesCache = { timestamp: 0, projectId: "", items: [] }; };
 const invalidateMarketCache = () => { pricesCache = { timestamp: 0, projectId: "", items: [] }; };
 const invalidateSectionsCache = () => { sectionsCache = { timestamp: 0, projectId: "", items: [] }; legacySectionsCache = { timestamp: 0, projectId: "", reports: [], alerts: [], blood: [] }; };
@@ -167,12 +222,14 @@ export default {
     if (action === "get_session" || action === "get_my_businesses") {
       const auth = await requireGoogleAuth(env, idToken);
       if (auth.errorResponse) return auth.errorResponse;
-      const isAdmin = isAdminUser(env, auth.user), profile = toSessionInfo(env, auth.user);
-      if (action === "get_session") return jsonRes({ ok: true, isAdmin, profile });
+      const access = await resolveAdminAccess(env, auth.user, auth.idToken), profile = toSessionInfo(auth.user, access);
+      if (action === "get_session") return jsonRes({ ok: true, isAdmin: access.isAdmin, isSuperAdmin: access.isSuperAdmin, role: access.role, permissions: access.permissions, profile });
       const res = await runServicesQuery(env, auth.idToken, "ownerUid", auth.user.uid, 50);
       if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل أنشطتك حالياً." }, 502);
-      return jsonRes({ ok: true, isAdmin, profile, businesses: sortUpdatedDesc(res.items).map(toOwnerPlace) });
+      return jsonRes({ ok: true, isAdmin: access.isAdmin, isSuperAdmin: access.isSuperAdmin, role: access.role, permissions: access.permissions, profile, businesses: sortUpdatedDesc(res.items).map(toOwnerPlace) });
     }
+    if (action === "admin_dashboard_stats") return handleAdminDashboardStats(env, idToken, cfg);
+    if (STAFF_ADMIN_ACTIONS.has(action)) return handleStaffAdminAction(action, body, env, idToken);
     if (action === "upload_image") return handleUploadImage(body, env, idToken, url.origin);
     if (action === "submit_business") return handleSubmitBusiness(body, env, idToken, cfg);
     if (action === "update_my_business" || action === "resubmit_business" || action === "toggle_open") return handleOwnerMutation(action, body, env, idToken, cfg);
@@ -477,10 +534,11 @@ async function loadAppConfig(env, idToken, bypassCache) {
   } catch (err) { return { cfg: defaultConfig(), exists: false, status: "exception", error: String(err) }; }
 }
 async function handleConfigAction(action, body, env, idToken) {
-  const auth = await requireAdmin(env, idToken);
+  const reqPerm = action === "admin_get_config" ? null : "config";
+  const auth = await requireAdmin(env, idToken, reqPerm);
   if (auth.errorResponse) return auth.errorResponse;
   const cur = await loadAppConfig(env, auth.idToken, true);
-  if (action === "admin_get_config") return jsonRes({ ok: true, isAdmin: true, configExists: cur.exists, error: cur.error || null, config: cur.cfg });
+  if (action === "admin_get_config") return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: auth.access.isSuperAdmin, role: auth.access.role, permissions: auth.access.permissions, configExists: cur.exists, error: cur.error || null, config: cur.cfg });
   const now = new Date().toISOString();
   if (action === "admin_save_config") {
     const p = {};
@@ -555,7 +613,8 @@ async function handleSubmitBusiness(body, env, idToken, cfg) {
   };
   const created = await fsDocRequest(`${fsBaseUrl(env)}/services`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.idToken}` }, body: JSON.stringify({ fields: encodeFields(fields) }) }, "Firestore create");
   if (!created.doc) return jsonRes({ ok: false, error: created.error, reply_ar: "تعذّر حفظ طلب النشاط. تأكد من صلاحيات Firestore." }, created.status === 403 ? 403 : 502);
-  return jsonRes({ ok: true, isAdmin: isAdminUser(env, auth.user), reply_ar: "تم تسجيل نشاطك التجاري بنجاح وإرساله للإدارة للمراجعة والتوثيق.", business: toOwnerPlace(created.doc) }, 201);
+  const access = await resolveAdminAccess(env, auth.user, auth.idToken);
+  return jsonRes({ ok: true, isAdmin: access.isAdmin, isSuperAdmin: access.isSuperAdmin, role: access.role, permissions: access.permissions, reply_ar: "تم تسجيل نشاطك التجاري بنجاح وإرساله للإدارة للمراجعة والتوثيق.", business: toOwnerPlace(created.doc) }, 201);
 }
 async function handleOwnerMutation(action, body, env, idToken, cfg) {
   const auth = await requireGoogleAuth(env, idToken);
@@ -564,7 +623,7 @@ async function handleOwnerMutation(action, body, env, idToken, cfg) {
   if (!isValidId(serviceId)) return jsonRes({ ok: false, reply_ar: "معرّف النشاط غير صالح." }, 400);
   const found = await readBusinessById(env, auth.idToken, serviceId);
   if (!found.doc) return jsonRes({ ok: false, reply_ar: "النشاط غير موجود.", error: found.error }, found.status === 404 ? 404 : 502);
-  const isAdmin = isAdminUser(env, auth.user), isOwner = found.doc.ownerUid === auth.user.uid;
+  const access = await resolveAdminAccess(env, auth.user, auth.idToken), isAdmin = hasPerm(access, "businesses"), isOwner = found.doc.ownerUid === auth.user.uid;
   if (action === "resubmit_business") {
     if (!isOwner) return jsonRes({ ok: false, reply_ar: "غير مسموح لك بإعادة إرسال نشاط لا تملكه." }, 403);
     if (found.doc.status !== "rejected") return jsonRes({ ok: false, reply_ar: "إعادة الإرسال متاحة فقط للأنشطة المرفوضة بعد تعديل بياناتها." }, 400);
@@ -593,8 +652,98 @@ async function handleOwnerMutation(action, body, env, idToken, cfg) {
   invalidateCache();
   return jsonRes({ ok: true, isAdmin, reply_ar: "تم تحديث بروفايل نشاطك التجاري بنجاح.", business: isAdmin ? toAdminPlace(updated.doc) : toOwnerPlace(updated.doc) });
 }
+async function handleAdminDashboardStats(env, idToken, cfg) {
+  const auth = await requireAdmin(env, idToken, null);
+  if (auth.errorResponse) return auth.errorResponse;
+  const tasks = [
+    runServicesQuery(env, auth.idToken, "status", "pending", 300),
+    runServicesQuery(env, auth.idToken, "status", "approved", 500),
+    runCollectionQuery(env, auth.idToken, "city_reports", null, null, 200, (d) => parseGenericDoc(d, "city_reports")),
+    loadMarketPrices(env, auth.idToken, { bypassCache: false, includeInactive: false }, cfg),
+    runCollectionQuery(env, auth.idToken, "city_alerts", null, null, 60, (d) => parseGenericDoc(d, "city_alerts")),
+    runCollectionQuery(env, auth.idToken, "blood_requests", null, null, 60, (d) => parseGenericDoc(d, "blood_requests")),
+    auth.access.isSuperAdmin
+      ? runCollectionQuery(env, auth.idToken, ADMINS_COLLECTION, null, null, 100, parseAdminDoc)
+      : Promise.resolve({ items: [], error: "" }),
+  ];
+  const [pendBiz, apprBiz, reps, mps, alerts, blood, staff] = await Promise.all(tasks);
+  const repItems = reps.items || [];
+  const pendingReports = repItems.filter((r) => ["open", "pending"].includes(String(r.status || "").toLowerCase())).length;
+  const approvedReports = repItems.filter((r) => PUBLIC_REPORT_STATUSES.has(String(r.status || "").toLowerCase()) && r.active).length;
+  const approvedList = apprBiz.items || [];
+  const verifiedBusinesses = approvedList.filter((b) => b.verified).length;
+  return jsonRes({
+    ok: true, isAdmin: true, isSuperAdmin: auth.access.isSuperAdmin, role: auth.access.role, permissions: auth.access.permissions,
+    stats: {
+      pendingBusinesses: (pendBiz.items || []).length,
+      approvedBusinesses: approvedList.length,
+      verifiedBusinesses,
+      pendingReports,
+      approvedReports,
+      marketPricesCount: (mps.items || []).length,
+      activeAlertsCount: (alerts.items || []).filter((a) => a.active && !isExpired(a.expiresAt)).length,
+      bloodRequestsCount: (blood.items || []).filter((b) => b.active && !isExpired(b.expiresAt)).length,
+      staffCount: (staff.items || []).filter((s) => s.active).length,
+    },
+  });
+}
+
+async function handleStaffAdminAction(action, body, env, idToken) {
+  const auth = await requireSuperAdmin(env, idToken);
+  if (auth.errorResponse) return auth.errorResponse;
+  if (action === "admin_list_staff") {
+    const res = await runCollectionQuery(env, auth.idToken, ADMINS_COLLECTION, null, null, 150, parseAdminDoc);
+    if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل قائمة المشرفين." }, 502);
+    return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: true, role: "super_admin", permissions: auth.access.permissions, count: res.items.length, staff: sortUpdatedDesc(res.items) });
+  }
+  if (action === "admin_save_staff") {
+    const rawId = String(body?.admin_id || body?.id || "").trim();
+    const rawEmail = String(body?.email || "").trim().toLowerCase();
+    const rawUid = String(body?.uid || "").trim();
+    let docId = "";
+    if (rawId && isValidAdminId(rawId)) docId = EMAIL_ID_RE.test(rawId.toLowerCase()) ? rawId.toLowerCase() : rawId;
+    else if (rawUid && isValidId(rawUid)) docId = rawUid;
+    else if (rawEmail && EMAIL_ID_RE.test(rawEmail)) docId = rawEmail;
+    if (!docId) return jsonRes({ ok: false, reply_ar: "أدخل بريد جوجل صحيح أو معرّف UID صالح للمشرف." }, 400);
+    if (docId === auth.user.uid || (auth.user.email && docId === auth.user.email.toLowerCase())) {
+      return jsonRes({ ok: false, reply_ar: "لا يمكن تعديل حساب المدير العام الأساسي من هذه القائمة." }, 400);
+    }
+    const role = String(body?.role || "moderator").trim() === "super_admin" ? "super_admin" : "moderator";
+    const isSuperRole = role === "super_admin";
+    const now = new Date().toISOString();
+    const fields = {
+      name: sanitizeText(body?.name || rawEmail || rawUid || docId, 80),
+      email: EMAIL_ID_RE.test(rawEmail) ? rawEmail : (EMAIL_ID_RE.test(docId) ? docId : ""),
+      uid: isValidId(rawUid) ? rawUid : (!EMAIL_ID_RE.test(docId) ? docId : ""),
+      role,
+      active: typeof body?.active === "boolean" ? body.active : true,
+      permissions: sanitizePermissions(body?.permissions, isSuperRole),
+      notes: sanitizeText(body?.notes || "", 200),
+      updatedAt: now,
+      updatedBy: auth.user.uid,
+      updatedByEmail: auth.user.email || "",
+    };
+    if (!rawId) fields.createdAt = now;
+    const saved = await patchDocFields(env, auth.idToken, ADMINS_COLLECTION, docId, fields, parseAdminDoc, "staff upsert");
+    if (!saved.doc) return jsonRes({ ok: false, error: saved.error, reply_ar: "تعذّر حفظ بيانات المشرف. تأكد من تحديث firestore.rules." }, saved.status === 403 ? 403 : 502);
+    return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: true, staff_member: saved.doc, reply_ar: rawId ? "تم تحديث صلاحيات المشرف بنجاح." : "تم تعيين المشرف بنجاح ✓" });
+  }
+  if (action === "admin_delete_staff") {
+    const docId = String(body?.admin_id || body?.id || "").trim();
+    if (!isValidAdminId(docId)) return jsonRes({ ok: false, reply_ar: "معرّف المشرف غير صالح." }, 400);
+    if (docId === auth.user.uid || (auth.user.email && docId.toLowerCase() === auth.user.email.toLowerCase())) {
+      return jsonRes({ ok: false, reply_ar: "لا يمكن حذف المدير العام الأساسي." }, 400);
+    }
+    const del = await fsDocRequest(`${fsBaseUrl(env)}/${ADMINS_COLLECTION}/${encodeURIComponent(docId)}`, { method: "DELETE", headers: { Authorization: `Bearer ${auth.idToken}` } }, "staff delete", parseAdminDoc);
+    if (del.error) return jsonRes({ ok: false, error: del.error, reply_ar: "تعذّر حذف المشرف." }, del.status === 403 ? 403 : 502);
+    return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: true, deleted_id: docId, reply_ar: "تم سحب الصلاحية وحذف المشرف." });
+  }
+  return jsonRes({ ok: false, reply_ar: "إجراء المشرفين غير معروف." }, 400);
+}
+
 async function handleAdminAction(action, body, env, idToken) {
-  const auth = await requireAdmin(env, idToken);
+  const reqPerm = action === "admin_delete_business" ? "delete" : "businesses";
+  const auth = await requireAdmin(env, idToken, reqPerm);
   if (auth.errorResponse) return auth.errorResponse;
   if (action === "admin_list_businesses") {
     const filterStatus = String(body?.filter_status || "pending").trim(), filterCat = normalizeSlug(body?.category);
@@ -602,7 +751,7 @@ async function handleAdminAction(action, body, env, idToken) {
     const res = filterStatus === "all" ? await runServicesQuery(env, auth.idToken, null, null, lim) : await runServicesQuery(env, auth.idToken, "status", filterStatus, lim);
     if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل قائمة الإدارة." }, 502);
     const list = filterCat && filterCat !== "all" ? res.items.filter((x) => x.category === filterCat) : res.items;
-    return jsonRes({ ok: true, isAdmin: true, filter_status: filterStatus, count: list.length, businesses: sortUpdatedDesc(list).map(toAdminPlace) });
+    return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: auth.access.isSuperAdmin, role: auth.access.role, permissions: auth.access.permissions, filter_status: filterStatus, count: list.length, businesses: sortUpdatedDesc(list).map(toAdminPlace) });
   }
   const serviceId = String(body?.service_id || body?.serviceId || "").trim();
   if (!isValidId(serviceId)) return jsonRes({ ok: false, reply_ar: "معرّف النشاط غير صالح." }, 400);
@@ -610,22 +759,23 @@ async function handleAdminAction(action, body, env, idToken) {
     const del = await fsDocRequest(`${fsBaseUrl(env)}/services/${encodeURIComponent(serviceId)}`, { method: "DELETE", headers: { Authorization: `Bearer ${auth.idToken}` } }, "Firestore delete");
     if (del.error) return jsonRes({ ok: false, error: del.error, reply_ar: "تعذّر حذف النشاط." }, del.status === 403 ? 403 : 502);
     invalidateCache();
-    return jsonRes({ ok: true, isAdmin: true, deleted_id: serviceId, reply_ar: "تم حذف النشاط من الدليل." });
+    return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: auth.access.isSuperAdmin, deleted_id: serviceId, reply_ar: "تم حذف النشاط من الدليل." });
   }
   const decision = String(body?.decision || "").trim(), reason = sanitizeText(body?.reason || "", 300), now = new Date().toISOString();
+  const audit = { reviewedBy: auth.user.uid, reviewedByEmail: auth.user.email || "", reviewedByName: auth.access.label || auth.user.displayName || auth.user.email || "", updatedAt: now };
   const decisions = {
-    approve: [{ status: "approved", verified: false, verifiedAt: null, verifiedBy: null, rejectReason: "", updatedAt: now }, "تم اعتماد النشاط ونشره في الدليل بنجاح."],
-    approve_verify: [{ status: "approved", verified: true, verifiedAt: now, verifiedBy: auth.user.uid, rejectReason: "", updatedAt: now }, "تم اعتماد النشاط ومنحه شارة التوثيق بنجاح."],
-    reject: [{ status: "rejected", verified: false, rejectReason: reason || "البيانات غير مكتملة، يرجى المراجعة وإعادة الإرسال.", updatedAt: now }, "تم رفض الطلب وإبلاغ صاحب النشاط بالسبب."],
-    suspend: [{ status: "suspended", verified: false, rejectReason: reason || "تم إيقاف النشاط مؤقتاً من الإدارة.", updatedAt: now }, "تم إيقاف النشاط وإخفاؤه من الدليل العام."],
-    unverify: [{ status: body?.keep_visible === false ? "pending" : "approved", verified: false, verifiedAt: null, verifiedBy: null, updatedAt: now }, "تم سحب شارة التوثيق وقفل التحكم عن النشاط."],
+    approve: [{ status: "approved", verified: false, verifiedAt: null, verifiedBy: null, rejectReason: "", ...audit }, "تم اعتماد النشاط ونشره في الدليل بنجاح."],
+    approve_verify: [{ status: "approved", verified: true, verifiedAt: now, verifiedBy: auth.user.uid, rejectReason: "", ...audit }, "تم اعتماد النشاط ومنحه شارة التوثيق بنجاح."],
+    reject: [{ status: "rejected", verified: false, rejectReason: reason || "البيانات غير مكتملة، يرجى المراجعة وإعادة الإرسال.", ...audit }, "تم رفض الطلب وإبلاغ صاحب النشاط بالسبب."],
+    suspend: [{ status: "suspended", verified: false, rejectReason: reason || "تم إيقاف النشاط مؤقتاً من الإدارة.", ...audit }, "تم إيقاف النشاط وإخفاؤه من الدليل العام."],
+    unverify: [{ status: body?.keep_visible === false ? "pending" : "approved", verified: false, verifiedAt: null, verifiedBy: null, ...audit }, "تم سحب شارة التوثيق وقفل التحكم عن النشاط."],
   };
   const entry = decisions[decision];
   if (!entry) return jsonRes({ ok: false, reply_ar: "قرار المراجعة غير معروف." }, 400);
   const updated = await patchDocFields(env, auth.idToken, "services", serviceId, entry[0], parseServiceDoc, "Firestore patch");
   if (!updated.doc) return jsonRes({ ok: false, error: updated.error, reply_ar: "تعذّر حفظ قرار الإدارة." }, updated.status === 403 ? 403 : 502);
   invalidateCache();
-  return jsonRes({ ok: true, isAdmin: true, reply_ar: entry[1], business: toAdminPlace(updated.doc) });
+  return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: auth.access.isSuperAdmin, reply_ar: entry[1], business: toAdminPlace(updated.doc) });
 }
 
 function parsePriceFields(rawPrice, rawUnit) {
@@ -676,7 +826,7 @@ async function handleMarketPricesAction(action, body, env, idToken, cfg) {
     const items = cat && cat !== "all" ? res.items.filter((x) => x.category === cat) : res.items;
     return jsonRes({ ok: true, count: items.length, prices: items });
   }
-  const auth = await requireAdmin(env, idToken); if (auth.errorResponse) return auth.errorResponse;
+  const auth = await requireAdmin(env, idToken, "market"); if (auth.errorResponse) return auth.errorResponse;
   const now = new Date().toISOString();
   if (action === "admin_list_market_prices") {
     const res = await loadMarketPrices(env, auth.idToken, { bypassCache: true, includeInactive: true }, cfg);
@@ -860,7 +1010,7 @@ async function handleSectionAction(action, body, env, idToken, cfg) {
     if (fields.status === "approved") invalidateSectionsCache();
     return jsonRes({ ok: true, reply_ar: fields.status === "approved" ? "تم نشر مشاركتك بنجاح." : "تم استلام مشاركتك بنجاح وسيتم مراجعتها.", item: created.doc }, 201);
   }
-  const auth = await requireAdmin(env, idToken); if (auth.errorResponse) return auth.errorResponse;
+  const auth = await requireAdmin(env, idToken, isAll ? null : sectionRequiredPerm(section)); if (auth.errorResponse) return auth.errorResponse;
   if (action === "admin_list_items") {
     const res = isLegacy || isAll
       ? await runCollectionQuery(env, auth.idToken, targetCol, null, null, 300, (d) => parseGenericDoc(d, isLegacy ? section : ""))
@@ -877,7 +1027,7 @@ async function handleSectionAction(action, body, env, idToken, cfg) {
     if (hasOwn(body, "status")) fields.status = sanitizeText(body.status, 30) || "approved";
     else if (isCreate) fields.status = section === "city_reports" ? "open" : "approved";
     if (isCreate) { if (!hasOwn(fields, "active")) fields.active = true; if (!hasOwn(fields, "pinned")) fields.pinned = false; if (!hasOwn(fields, "sortOrder")) fields.sortOrder = 100; fields.createdAt = now; }
-    fields.updatedAt = now; fields.updatedBy = auth.user.uid;
+    fields.updatedAt = now; fields.updatedBy = auth.user.uid; fields.updatedByEmail = auth.user.email || "";
     const result = itemId
       ? await patchDocFields(env, auth.idToken, targetCol, itemId, fields, (d) => parseGenericDoc(d, section), "section patch")
       : await fsDocRequest(`${fsBaseUrl(env)}/${targetCol}`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.idToken}` }, body: JSON.stringify({ fields: encodeFields(fields) }) }, "section create", (d) => parseGenericDoc(d, section));
@@ -931,10 +1081,20 @@ async function requireGoogleAuth(env, idToken) {
   if (!user.isGoogle) return { errorResponse: jsonRes({ ok: false, reply_ar: "هذه العملية متاحة فقط عبر تسجيل الدخول بحساب جوجل." }, 403) };
   return { user, idToken, errorResponse: null };
 }
-async function requireAdmin(env, idToken) {
+async function requireAdmin(env, idToken, requiredPerm = null) {
   const auth = await requireGoogleAuth(env, idToken);
   if (auth.errorResponse) return auth;
-  return isAdminUser(env, auth.user) ? auth : { errorResponse: jsonRes({ ok: false, reply_ar: "هذه الصلاحية خاصة بإدارة التطبيق فقط." }, 403) };
+  const access = await resolveAdminAccess(env, auth.user, auth.idToken);
+  if (!access.isAdmin) return { errorResponse: jsonRes({ ok: false, reply_ar: "هذه الصلاحية خاصة بإدارة التطبيق فقط." }, 403) };
+  if (requiredPerm && !hasPerm(access, requiredPerm)) {
+    return { errorResponse: jsonRes({ ok: false, isAdmin: true, role: access.role, permissions: access.permissions, reply_ar: "ليس لديك صلاحية تنفيذ هذا الإجراء — تواصل مع المدير العام." }, 403) };
+  }
+  return { ...auth, access };
+}
+async function requireSuperAdmin(env, idToken) {
+  const auth = await requireAdmin(env, idToken, null);
+  if (auth.errorResponse) return auth;
+  return auth.access.isSuperAdmin ? auth : { errorResponse: jsonRes({ ok: false, isAdmin: true, role: auth.access.role, reply_ar: "هذه الصلاحية متاحة للمدير العام فقط." }, 403) };
 }
 function getOwnerEditLockMessage(doc) {
   if (doc.status === "pending") return "نشاطك قيد المراجعة حالياً من الإدارة. بعد التوثيق هيتفتحلك التحكم الكامل في المنتجات والأسعار وحالة الفتح.";
@@ -952,7 +1112,7 @@ async function verifyFirebaseToken(apiKey, idToken) {
     return { uid: String(u.localId), email: String(u.email || "").trim().toLowerCase(), emailVerified: Boolean(u.emailVerified), displayName: String(u.displayName || "").trim(), photoUrl: sanitizeHttps(u.photoUrl || ""), providers, isGoogle: providers.includes("google.com") };
   } catch (err) { console.error("Token verify error:", err); return null; }
 }
-const toSessionInfo = (env, u) => ({ uid: u.uid, displayName: u.displayName, email: u.email, photoUrl: u.photoUrl, isGoogle: u.isGoogle, isAdmin: isAdminUser(env, u) });
+const toSessionInfo = (u, access) => ({ uid: u.uid, displayName: u.displayName, email: u.email, photoUrl: u.photoUrl, isGoogle: u.isGoogle, isAdmin: Boolean(access?.isAdmin), isSuperAdmin: Boolean(access?.isSuperAdmin), role: access?.role || "user", permissions: access?.permissions || makeAllPerms(false, false) });
 async function loadApprovedServices(env, idToken, bypassCache, cfg) {
   const projectId = getProjectId(env), now = Date.now(), ttl = cfg?.cacheTtlMs || DEFAULT_CACHE_TTL_MS, lim = cfg?.servicesQueryLimit || 300;
   if (!bypassCache && servicesCache.projectId === projectId && now - servicesCache.timestamp < ttl) return { items: servicesCache.items, status: "cache", error: "" };
@@ -998,14 +1158,14 @@ function parseServiceDoc(doc) {
     hasDelivery: typeof d.hasDelivery === "boolean" ? d.hasDelivery : null, lat: okCoords ? lat : null, lng: okCoords ? lng : null, rating: 0, ratingCount: 0, keywords: parseStringList(d.keywords, 30, 40), products,
     extra: d.extra && typeof d.extra === "object" && !Array.isArray(d.extra) ? d.extra : {},
     ownerUid: String(d.ownerUid || "").trim(), ownerName: String(d.ownerName || "").trim(), ownerEmail: String(d.ownerEmail || "").trim(),
-    status: String(d.status || "approved").trim(), verified: d.verified === true, verifiedAt: d.verifiedAt || null, verifiedBy: String(d.verifiedBy || "").trim(),
+    status: String(d.status || "approved").trim(), verified: d.verified === true, verifiedAt: d.verifiedAt || null, verifiedBy: String(d.verifiedBy || "").trim(), reviewedBy: String(d.reviewedBy || "").trim(), reviewedByEmail: String(d.reviewedByEmail || "").trim(), reviewedByName: String(d.reviewedByName || "").trim(),
     rejectReason: String(d.rejectReason || "").trim(), createdAt: d.createdAt || null, updatedAt: d.updatedAt || null,
     mapsUrl: okCoords ? `https://www.google.com/maps/search/?api=1&query=${lat},${lng}` : "", source: "firestore",
   };
 }
 const toPublicPlace = (i) => ({ id: i.id, name: i.name, category: i.category, phone: i.phone, whatsapp: i.whatsapp, address: i.address, hours: i.hours, description: i.description, logoUrl: i.logoUrl, coverUrl: i.coverUrl, isOpen: i.isOpen, hasDelivery: i.hasDelivery, lat: i.lat, lng: i.lng, rating: i.rating, ratingCount: i.ratingCount, keywords: i.keywords, products: i.products, matchedProducts: i.matchedProducts || i.products.slice(0, 12), extra: i.extra || {}, verified: i.verified, status: i.status, mapsUrl: i.mapsUrl, source: i.source });
 const toOwnerPlace = (i) => ({ ...toPublicPlace(i), ownerUid: i.ownerUid, ownerName: i.ownerName, ownerEmail: i.ownerEmail, verifiedAt: i.verifiedAt, rejectReason: i.rejectReason, createdAt: i.createdAt, updatedAt: i.updatedAt });
-const toAdminPlace = (i) => ({ ...toOwnerPlace(i), verifiedBy: i.verifiedBy });
+const toAdminPlace = (i) => ({ ...toOwnerPlace(i), verifiedBy: i.verifiedBy, reviewedBy: i.reviewedBy || "", reviewedByEmail: i.reviewedByEmail || "", reviewedByName: i.reviewedByName || "" });
 function buildEditablePatch(body, cfg) {
   const patch = {};
   if (hasOwn(body, "name")) patch.name = sanitizeText(body.name, 100);
