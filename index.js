@@ -1,6 +1,6 @@
 const GEMINI_API_KEY = "";
-const WORKER_MODE = "dynamic-expandable-v5";
-const WORKER_BUILD = "2026-12-20-r5";
+const WORKER_MODE = "dynamic-expandable-v6";
+const WORKER_BUILD = "2026-12-20-r6";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -10,6 +10,7 @@ const CONFIG_COLLECTION = "app_config";
 const CONFIG_DOC_ID = "main";
 const SECTIONS_COLLECTION = "sections_data";
 const ADMINS_COLLECTION = "admins";
+const USERS_COLLECTION = "users";
 const STAFF_ADMIN_ACTIONS = new Set(["admin_list_staff", "admin_save_staff", "admin_delete_staff"]);
 const PERMISSION_KEYS = ["businesses", "reports", "market", "alerts", "blood", "sections", "config", "delete"];
 const EMAIL_ID_RE = /^[^\s/@]+@[^\s/@]+\.[^\s/@]+$/;
@@ -144,6 +145,39 @@ async function resolveAdminAccess(env, user, idToken) {
 }
 const hasPerm = (access, perm) => Boolean(access?.isAdmin && (access.isSuperAdmin || !perm || access.permissions?.[perm] === true));
 const sectionRequiredPerm = (sec) => sec === "city_reports" ? "reports" : sec === "city_alerts" ? "alerts" : sec === "blood_requests" ? "blood" : "sections";
+function parseUserDoc(doc) {
+  if (!doc?.fields) return null;
+  const fullName = String(doc.name || ""), d = Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, parseFirestoreValue(v)]));
+  const uid = String(d.uid || (fullName.includes("/") ? fullName.split("/").pop() : "")).trim();
+  if (!uid) return null;
+  return {
+    uid,
+    displayName: String(d.displayName || d.name || "").trim(),
+    email: String(d.email || "").trim().toLowerCase(),
+    photoUrl: sanitizeHttps(d.photoUrl || ""),
+    emailVerified: Boolean(d.emailVerified),
+    lastSeenAt: d.lastSeenAt || d.updatedAt || null,
+    updatedAt: d.updatedAt || null,
+  };
+}
+async function upsertGoogleUserProfile(env, idToken, user) {
+  if (!user?.uid || !user.isGoogle || !idToken) return;
+  const now = new Date().toISOString();
+  const fields = {
+    uid: user.uid,
+    displayName: sanitizeText(user.displayName || "", 80),
+    email: String(user.email || "").trim().toLowerCase(),
+    photoUrl: sanitizeHttps(user.photoUrl || ""),
+    emailVerified: Boolean(user.emailVerified),
+    lastSeenAt: now,
+    updatedAt: now,
+  };
+  try {
+    await patchDocFields(env, idToken, USERS_COLLECTION, user.uid, fields, parseUserDoc, "user profile upsert");
+  } catch {
+    // تجاهل صامت لو لم تُنشر قواعد مجموعة users بعد
+  }
+}
 const invalidateCache = () => { servicesCache = { timestamp: 0, projectId: "", items: [] }; };
 const invalidateMarketCache = () => { pricesCache = { timestamp: 0, projectId: "", items: [] }; };
 const invalidateSectionsCache = () => { sectionsCache = { timestamp: 0, projectId: "", items: [] }; legacySectionsCache = { timestamp: 0, projectId: "", reports: [], alerts: [], blood: [] }; };
@@ -222,13 +256,18 @@ export default {
     if (action === "get_session" || action === "get_my_businesses") {
       const auth = await requireGoogleAuth(env, idToken);
       if (auth.errorResponse) return auth.errorResponse;
-      const access = await resolveAdminAccess(env, auth.user, auth.idToken), profile = toSessionInfo(auth.user, access);
+      const [access] = await Promise.all([
+        resolveAdminAccess(env, auth.user, auth.idToken),
+        upsertGoogleUserProfile(env, auth.idToken, auth.user),
+      ]);
+      const profile = toSessionInfo(auth.user, access);
       if (action === "get_session") return jsonRes({ ok: true, isAdmin: access.isAdmin, isSuperAdmin: access.isSuperAdmin, role: access.role, permissions: access.permissions, profile });
       const res = await runServicesQuery(env, auth.idToken, "ownerUid", auth.user.uid, 50);
       if (res.error) return jsonRes({ ok: false, error: res.error, reply_ar: "تعذّر تحميل أنشطتك حالياً." }, 502);
       return jsonRes({ ok: true, isAdmin: access.isAdmin, isSuperAdmin: access.isSuperAdmin, role: access.role, permissions: access.permissions, profile, businesses: sortUpdatedDesc(res.items).map(toOwnerPlace) });
     }
     if (action === "admin_dashboard_stats") return handleAdminDashboardStats(env, idToken, cfg);
+    if (action === "admin_list_users") return handleAdminListUsers(env, idToken);
     if (STAFF_ADMIN_ACTIONS.has(action)) return handleStaffAdminAction(action, body, env, idToken);
     if (action === "upload_image") return handleUploadImage(body, env, idToken, url.origin);
     if (action === "submit_business") return handleSubmitBusiness(body, env, idToken, cfg);
@@ -665,8 +704,11 @@ async function handleAdminDashboardStats(env, idToken, cfg) {
     auth.access.isSuperAdmin
       ? runCollectionQuery(env, auth.idToken, ADMINS_COLLECTION, null, null, 100, parseAdminDoc)
       : Promise.resolve({ items: [], error: "" }),
+    auth.access.isSuperAdmin
+      ? runCollectionQuery(env, auth.idToken, USERS_COLLECTION, null, null, 300, parseUserDoc)
+      : Promise.resolve({ items: [], error: "" }),
   ];
-  const [pendBiz, apprBiz, reps, mps, alerts, blood, staff] = await Promise.all(tasks);
+  const [pendBiz, apprBiz, reps, mps, alerts, blood, staff, usersRes] = await Promise.all(tasks);
   const repItems = reps.items || [];
   const pendingReports = repItems.filter((r) => ["open", "pending"].includes(String(r.status || "").toLowerCase())).length;
   const approvedReports = repItems.filter((r) => PUBLIC_REPORT_STATUSES.has(String(r.status || "").toLowerCase()) && r.active).length;
@@ -684,8 +726,51 @@ async function handleAdminDashboardStats(env, idToken, cfg) {
       activeAlertsCount: (alerts.items || []).filter((a) => a.active && !isExpired(a.expiresAt)).length,
       bloodRequestsCount: (blood.items || []).filter((b) => b.active && !isExpired(b.expiresAt)).length,
       staffCount: (staff.items || []).filter((s) => s.active).length,
+      usersCount: (usersRes.items || []).length,
     },
   });
+}
+
+async function handleAdminListUsers(env, idToken) {
+  const auth = await requireSuperAdmin(env, idToken);
+  if (auth.errorResponse) return auth.errorResponse;
+  const [usersRes, staffRes] = await Promise.all([
+    runCollectionQuery(env, auth.idToken, USERS_COLLECTION, null, null, 300, parseUserDoc),
+    runCollectionQuery(env, auth.idToken, ADMINS_COLLECTION, null, null, 150, parseAdminDoc),
+  ]);
+  if (usersRes.error) return jsonRes({ ok: false, error: usersRes.error, reply_ar: "تعذّر تحميل المستخدمين — تأكد من نشر قواعد firestore_rules الجديدة." }, 502);
+  const superUids = new Set(getAdminUids(env));
+  const superEmails = new Set(getAdminEmails(env));
+  const staffByUid = new Map(), staffByEmail = new Map();
+  for (const s of (staffRes.items || [])) {
+    if (s.uid) staffByUid.set(s.uid, s);
+    if (s.email) staffByEmail.set(s.email.toLowerCase(), s);
+    if (s.id) {
+      if (EMAIL_ID_RE.test(s.id.toLowerCase())) staffByEmail.set(s.id.toLowerCase(), s);
+      else staffByUid.set(s.id, s);
+    }
+  }
+  const enriched = (usersRes.items || []).map((u) => {
+    const isMainSuper = superUids.has(u.uid) || (u.email && superEmails.has(u.email.toLowerCase()));
+    const staffRec = staffByUid.get(u.uid) || (u.email ? staffByEmail.get(u.email.toLowerCase()) : null) || null;
+    const isSuper = isMainSuper || (staffRec && staffRec.active && staffRec.role === "super_admin");
+    const isAdmin = isSuper || Boolean(staffRec && staffRec.active);
+    return {
+      uid: u.uid,
+      displayName: u.displayName || u.email || u.uid,
+      email: u.email,
+      photoUrl: u.photoUrl,
+      emailVerified: u.emailVerified,
+      lastSeenAt: u.lastSeenAt,
+      isAdmin,
+      isSuperAdmin: isSuper,
+      isMainSuperAdmin: isMainSuper,
+      adminDocId: staffRec ? staffRec.id : "",
+      adminRole: isSuper ? "super_admin" : (staffRec ? staffRec.role : "user"),
+      adminActive: staffRec ? staffRec.active : false,
+    };
+  }).sort((a, b) => String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || "")));
+  return jsonRes({ ok: true, isAdmin: true, isSuperAdmin: true, count: enriched.length, users: enriched });
 }
 
 async function handleStaffAdminAction(action, body, env, idToken) {
