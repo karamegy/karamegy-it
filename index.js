@@ -1,6 +1,6 @@
 const GEMINI_API_KEY = "";
 const WORKER_MODE = "dynamic-expandable-v6";
-const WORKER_BUILD = "2026-12-20-r6";
+const WORKER_BUILD = "2026-12-28-r7";
 const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_PROJECT_ID = "itvp-f885b";
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
@@ -21,7 +21,17 @@ const MARKET_PUBLIC_ACTIONS = new Set(["list_market_prices"]);
 const MARKET_ADMIN_ACTIONS = new Set(["admin_list_market_prices", "admin_save_market_price", "admin_delete_market_price", "admin_bulk_market_prices"]);
 const CONFIG_ADMIN_ACTIONS = new Set(["admin_get_config", "admin_save_config", "admin_save_category", "admin_delete_category"]);
 const SECTION_ADMIN_ACTIONS = new Set(["admin_list_items", "admin_save_item", "admin_delete_item", "admin_bulk_items"]);
-const DEFAULT_STOP_WORDS = ["عايز", "عاوز", "اريد", "محتاج", "فين", "اين", "اقرب", "في", "من", "علي", "رقم", "تليفون", "هاتف", "عنوان", "مكان", "ممكن", "هات", "هاتلي", "قولي", "ابحث", "دور", "عن", "مفتوح", "شغال", "دلوقتي", "حالا", "فاتح", "شبرامنت", "لو", "سمحت", "اللي", "ايه", "فيه", "عندك", "موجود", "انا", "بكام", "سعر", "اسعار", "ارخص", "احسن", "مين", "بيبيع", "عند", "توصيل", "دليفري", "بيوصل", "موثق", "موثقه", "معتمد", "معتمده", "محلات", "محل"];
+const SHORT_VALID_TOKENS = new Set(["دم", "بن", "رز", "لب", "بط", "وز"]);
+const DEFAULT_STOP_WORDS = [
+  "عايز", "عاوز", "اريد", "محتاج", "فين", "اين", "اقرب", "في", "من", "علي", "رقم", "تليفون", "هاتف", "عنوان", "مكان",
+  "ممكن", "هات", "هاتلي", "قولي", "ابحث", "دور", "عن", "مفتوح", "شغال", "دلوقتي", "حالا", "فاتح", "شبرامنت", "الجيزه", "جيزه", "مصر", "النمرس",
+  "لو", "سمحت", "اللي", "ايه", "فيه", "عندك", "موجود", "انا", "بكام", "سعر", "اسعار", "ارخص", "احسن", "مين", "بيبيع", "عند",
+  "توصيل", "دليفري", "بيوصل", "موثق", "موثقه", "معتمد", "معتمده", "محلات", "محل",
+  "انت", "انتي", "انتم", "احنا", "هو", "هي", "هم", "ده", "دي", "دول", "كده", "ليه", "ازاي", "امتي", "ازيك", "عامله",
+  "عامل", "اخبارك", "حالك", "كيف", "صديقي", "ياصديقي", "صحبي", "صاحبي", "حبيبي", "اخويا", "شكرا", "تسلم", "تمام",
+  "كويس", "الحمد", "لله", "والله", "يعني", "بص", "شوف", "قول", "كلمني", "تحكيلي", "احكيلي", "صراحه", "بصراحه",
+  "فعلا", "جدا", "اوي", "خالص", "برده", "برضه", "كمان", "بس", "مش", "مفيش", "علشان", "عشان", "لكن", "النهارده", "امبارح", "بكره"
+];
 const DEFAULT_SERVICE_CATEGORIES = [
   ["all", "الكل"], ["pharmacies", "صيدليات ونوبتجية"], ["clinics", "أطباء وعيادات ومستشفيات"], ["labs", "معامل تحاليل وأشعة"], ["vet", "بيطري وثروة حيوانية"],
   ["transport", "مواصلات ومواقف ونقل"], ["market", "السوق والأعلاف والحبوب"], ["grocery", "سوبرماركت ومخابز وخضار"], ["food", "مطاعم ومشويات وحلويات"], ["crafts", "صنايعية وصيانة منزلية"],
@@ -38,15 +48,23 @@ const DEFAULT_CUSTOM_SECTIONS = [
   { key: "city_reports", label: "بلاغات المواطنين", description: "شكاوى وبلاغات الأهالي", publicRead: true, allowUserSubmit: true, allowAnonSubmit: true, autoApprove: false, active: true, sortOrder: 30 },
 ];
 const DEFAULT_CATEGORY_RULES = [
-  [/صيدلي|دواء|ادويه|علاج|نوبتج/, "pharmacies"], [/مستشف|عياد|دكتور|طبيب|اسنان|عظام|باطن|اطفال/, "clinics"],
-  [/تحاليل|معمل|اشع|مختبر/, "labs"], [/بيطر|مواشي|ابقار|دواجن/, "vet"],
-  [/موقف|مواصلات|ميكروباص|اتوبيس|تاكس|نقل/, "transport"], [/علف|اعلاف|طاحون|دش|حبوب|ذره|رده|سوق/, "market"],
-  [/سوبر ماركت|بقال|مخبز|فرن|عيش|خضار|فاكه|جزار|لحم/, "grocery"], [/مطعم|اكل|مشو|كافيه|قهو|كشر|فول|طعمي|بيتزا|شاورم|حلوي/, "food"],
-  [/سباك|كهربا|نجار|تكييف|صيان|حداد|صنايع/, "crafts"], [/ميكانيك|سيار|عربي|كاوتش|زيت|قطع غيار|بنزين/, "cars"],
-  [/غاز|مياه|ميه|سنترال|انترنت/, "utilities"], [/شرط|قسم|نقط|اسعاف|مطاف|طوار/, "emergency"],
-  [/بريد|حكوم|تموين|سجل مدني/, "gov"], [/مسجد|جامع(?!ه)|جمعيه خير|كنيس/, "mosques_charity"],
-  [/مدرس|حضان|مكتب|معهد|جامعه|كلي/, "education"], [/بنك|صراف|فيزا|atm/, "banks_atm"],
-  [/عقار|شقه|ارض|مواد بناء|اسمنت|حديد|سيراميك/, "real_estate"],
+  [/(?:^| )(?:ال)?(?:صيدلي|دواء|ادويه|علاج|نوبتج)/, "pharmacies"],
+  [/(?:^| )(?:ال)?(?:مستشف|عياد|دكتور|طبيب|اسنان|عظام|باطن|اطفال)/, "clinics"],
+  [/(?:^| )(?:ال)?(?:تحاليل|معمل|معامل|اشع|مختبر)/, "labs"],
+  [/(?:^| )(?:ال)?(?:بيطر|مواشي|ابقار|دواجن)/, "vet"],
+  [/(?:^| )(?:ال)?(?:موقف|مواصلات|ميكروباص|اتوبيس|تاكس|نقل)/, "transport"],
+  [/(?:^| )(?:ال)?(?:علف|علافه|اعلاف|طاحون|دش|حبوب|ذره|سوق)|(?:^| )(?:ال)?رده(?: |$)/, "market"],
+  [/(?:^| )(?:ال)?(?:سوبر ماركت|بقاله|مخبز|فرن|خضار|فاكه|جزار|لحوم|لحمه)|(?:^| )(?:ال)?(?:بقال|عيش)(?: |$)/, "grocery"],
+  [/(?:^| )(?:ال)?(?:مطعم|مطاعم|مشويات|كافيه|قهوه|كشري|فول|طعميه|بيتزا|شاورما|حلويات)|(?:^| )(?:ال)?اكل(?: |$)/, "food"],
+  [/(?:^| )(?:ال)?(?:سباك|كهربائ|نجار|تكييف|صيانه|حداد|صنايع)/, "crafts"],
+  [/(?:^| )(?:ال)?(?:ميكانيك|سيار|عربيه|عربيات|كاوتش|قطع غيار|بنزين)|(?:^| )(?:ال)?زيت(?: |$)/, "cars"],
+  [/(?:^| )(?:ال)?(?:غاز|مياه|سنترال|انترنت)|(?:^| )(?:ال)?ميه(?: |$)/, "utilities"],
+  [/(?:^| )(?:ال)?(?:شرطه|قسم شرطه|اسعاف|مطاف|طوارئ)/, "emergency"],
+  [/(?:^| )(?:ال)?(?:مكتب بريد|حكوم|تموين|سجل مدني)/, "gov"],
+  [/(?:^| )(?:ال)?(?:مسجد|جامع(?: |$)|جمعيه خير|كنيس)/, "mosques_charity"],
+  [/(?:^| )(?:ال)?(?:مدرسه|مدارس|حضانه|مكتبه|معهد|جامعه|كليه)/, "education"],
+  [/(?:^| )(?:ال)?(?:بنك|صراف|فيزا|atm)/, "banks_atm"],
+  [/(?:^| )(?:ال)?(?:عقار|شقه|شقق|مواد بناء|اسمنت|حديد|سيراميك)/, "real_estate"],
 ];
 const THOUSANDS_RE = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
 const PRICE_RE = /^(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)\s*(.*)$/;
@@ -205,12 +223,18 @@ const isExpired = (iso) => { if (!iso) return false; const t = Date.parse(String
 
 function inferCategory(q, cfg) {
   const n = normalizeAr(q);
+  const qWords = n.split(" ").filter(Boolean);
   const cats = Array.isArray(cfg?.serviceCategories) ? cfg.serviceCategories.filter((c) => c.active !== false) : DEFAULT_SERVICE_CATEGORIES;
   for (const c of cats) {
     if (c.key === "all" || !Array.isArray(c.keywords)) continue;
     for (const kw of c.keywords) {
-      const nk = normalizeAr(kw), stem = nk.length > 3 && nk.startsWith("ال") ? nk.slice(2) : nk;
-      if (nk.length >= 2 && (n.includes(nk) || (stem.length >= 3 && n.includes(stem)))) return c.key;
+      const nk = normalizeAr(kw);
+      if (nk.length < 2) continue;
+      if (nk.includes(" ")) {
+        if (` ${n} `.includes(` ${nk} `)) return c.key;
+      } else if (tokenMatchesWords(qWords, nk)) {
+        return c.key;
+      }
     }
   }
   const activeKeys = new Set(cats.map((c) => c.key));
@@ -298,19 +322,40 @@ export default {
       return jsonRes({ reply_ar: "", lat: null, lng: null, places: [...filtered].sort((a, b) => Number(b.verified) - Number(a.verified)).slice(0, 50).map(toPublicPlace), source: "firestore" });
     }
     const query = String(body?.query || "").trim();
-    if (!query) return jsonRes({ reply_ar: "ما سمعتش سؤالك كويس، جرّب تتكلم أو تكتب تاني.", lat: null, lng: null, places: [] });
+    if (!query) return jsonRes({ reply_ar: "ما سمعتش سؤالك كويس، جرّب تتكلم أو تكتب تاني.", is_chat: true, lat: null, lng: null, places: [] });
     const history = parseHistory(body?.history), normQuery = normalizeAr(query), stopWords = getStopWords(cfg);
-    const extraPrice = cfg.extraPriceKeywords.some((k) => { const nk = normalizeAr(k); return nk.length >= 2 && normQuery.includes(nk); });
+    const communityContext = sanitizeText(body?.community_context || "", 1200);
+    const qWords = normQuery.split(" ").filter(Boolean);
+    const extraPrice = cfg.extraPriceKeywords.some((k) => { const nk = normalizeAr(k); return nk.length >= 2 && (nk.includes(" ") ? ` ${normQuery} `.includes(` ${nk} `) : tokenMatchesWords(qWords, nk)); });
+    const wantsOpen = /(?:^| )(?:مفتوح|شغال|فاتح|نوبتج)/.test(normQuery);
+    const wantsDelivery = /(?:^| )(?:توصيل|دليفري|بيوصل|يوصل)/.test(normQuery);
+    const wantsPrice = /(?:^| )(?:بكام|سعر|اسعار|ارخص|اغلي|تكلف|بورص)/.test(normQuery) || extraPrice;
+    const wantsVerified = /(?:^| )(?:موثق|موثقه|معتمد|معتمده|مضمون)/.test(normQuery);
+    const wantsReports = /(?:^| )(?:ال)?(?:بلاغ|بلاغات|شكوي|شكاوي|عطل|اعطال|انقطاع|ماسور|صرف صحي|قمام|زبال|اناره|حفره)/.test(normQuery);
+    const wantsAlerts = /(?:^| )(?:ال)?(?:تنبيه|تنبيهات|تحذير|اخبار(?: |$)|عاجل|اعلان|اعلانات|اشعار)/.test(normQuery) && !/(?:^| )اخبارك/.test(normQuery);
+    const wantsBlood = /(?:^| )(?:تبرع|فصيل|فصائل|بنك الدم|محتاج دم|عايز دم)|(?:^| )دم(?: |$)/.test(normQuery);
+    const inferredCat = inferCategory(query, cfg);
+    const hasExplicitFilter = wantsOpen || wantsDelivery || wantsPrice || wantsVerified;
     const intents = {
-      wantsOpen: /مفتوح|شغال|دلوقتي|حالا|فاتح|نوبتج/.test(normQuery),
-      wantsDelivery: /توصيل|دليفري|بيوصل|يوصل/.test(normQuery),
-      wantsPrice: /بكام|سعر|اسعار|ارخص|اغلي|تكلف|بورص/.test(normQuery) || extraPrice,
-      wantsVerified: /موثق|معتمد|مضمون/.test(normQuery),
-      wantsReports: /بلاغ|شكو|شكاو|مشكل|عطل|اعطال|انقطاع|ماسور|مكسور|مضروب|صرف|قمام|زبال|انار|حفر/.test(normQuery),
-      wantsAlerts: /تنبيه|تحذير|اخبار|عاجل|اعلان|اشعار/.test(normQuery),
-      wantsBlood: /تبرع|فصيل|فصائل|بنك الدم|محتاج دم|عايز دم|دم /.test(normQuery) || /(?:^| )دم(?: |$)/.test(normQuery),
-      category: categoryHint !== "all" ? categoryHint : inferCategory(query, cfg),
+      wantsOpen, wantsDelivery, wantsPrice, wantsVerified, wantsReports, wantsAlerts, wantsBlood,
+      category: inferredCat || (hasExplicitFilter && categoryHint && categoryHint !== "all" ? categoryHint : ""),
     };
+    const searchTokens = extractSearchTokens(query, stopWords);
+    const hasSearchTrigger = /(?:^| )(?:عايز|عاوز|اريد|محتاج|فين|اين|اقرب|رقم|تليفون|عنوان|مكان|محل|محلات|ابحث|دور|بيبيع|موجود|بكام|سعر|اسعار|كابتن|مستعمل|وظيفه|توصيله|مفقود)/.test(normQuery);
+    const hasLocalIntent = Boolean(intents.category || hasExplicitFilter || wantsReports || wantsAlerts || wantsBlood);
+    const isCasualChat = !hasLocalIntent && !hasSearchTrigger && (
+      /^(?:ازيك|ازي حالك|كيف حالك|عامل ايه|عامله ايه|اخبارك ايه|السلام عليكم|وعليكم السلام|اهلا|مرحبا|هلا|هاي|صباح الخير|مساء الخير|صباح النور|مساء النور|صديقي|يا صديقي|شكرا|تسلم|تمام|الحمد لله|انت مين|من انت|عرفني بنفسك)(?: |$)/.test(normQuery)
+      || searchTokens.length === 0
+    );
+    if (isCasualChat && hasAiKey && hasAiModel) {
+      const aiReply = await replyWithGemini(env, query, history, [], intents, servicesCache.items.length || 0, [], [], cfg, "");
+      if (aiReply) {
+        return jsonRes({
+          reply_ar: sanitizeSpeech(aiReply.reply_ar), is_chat: true, lat: null, lng: null,
+          places: [], market_prices: [], section_items: [], source: "gemini",
+        });
+      }
+    }
     const [svcRes, secRes, legacyRes, mpRes] = await Promise.all([
       loadApprovedServices(env, idToken, false, cfg),
       loadPublicSectionsData(env, idToken, cfg, false),
@@ -318,7 +363,7 @@ export default {
       loadMarketPrices(env, idToken, { includeInactive: false }, cfg),
     ]);
     const publicMatched = rankServices(svcRes.items, query, intents, cfg).map(toPublicPlace);
-    const mpRequireHit = !(intents.wantsPrice || /بورص|شكار|شيكار|طن/.test(normQuery));
+    const mpRequireHit = !(intents.wantsPrice || /(?:^| )(?:ال)?(?:بورص|شكار|شيكار|طن)/.test(normQuery));
     const marketPrices = scoreTextItems(mpRes.items, query, stopWords, (x) => `${x.item} ${x.unit} ${x.notes} ${x.category}`, 12, mpRequireHit).map((x) => ({ item: x.item, price: x.price, price_egp: x.priceValue, unit: x.unit, category: x.category, notes: x.notes }));
     const allSectionPool = [...legacyRes.reports, ...legacyRes.alerts, ...legacyRes.blood, ...secRes.items];
     if (cfg.announcement) {
@@ -338,17 +383,17 @@ export default {
     if (intents.wantsBlood) for (const b of legacyRes.blood.slice(0, 4)) pushSec(b);
     const sectionItems = mergedSecs.map((x) => toAssistantSectionItem(x, secLabelMap));
     if (hasAiKey && hasAiModel) {
-      const aiReply = await replyWithGemini(env, query, history, publicMatched, intents, svcRes.items.length, marketPrices, sectionItems, cfg);
+      const aiReply = await replyWithGemini(env, query, history, publicMatched, intents, svcRes.items.length, marketPrices, sectionItems, cfg, communityContext);
       if (aiReply) {
         const isPureChat = aiReply.isChat === true;
         const chosen = !isPureChat && publicMatched.length > 0 && aiReply.bestIndex >= 0 ? publicMatched[aiReply.bestIndex] || publicMatched[0] : null;
         const chosenSec = !isPureChat && !chosen ? sectionItems.find((x) => hasCoords(x)) || null : null;
         const navTarget = chosen && hasCoords(chosen) ? chosen : chosenSec;
         return jsonRes({
-          reply_ar: sanitizeSpeech(aiReply.reply_ar), lat: navTarget ? navTarget.lat : null, lng: navTarget ? navTarget.lng : null,
+          reply_ar: sanitizeSpeech(aiReply.reply_ar), is_chat: isPureChat, lat: navTarget ? navTarget.lat : null, lng: navTarget ? navTarget.lng : null,
           places: isPureChat ? [] : publicMatched, market_prices: isPureChat ? [] : marketPrices, section_items: isPureChat ? [] : sectionItems,
           best_index: chosen ? aiReply.bestIndex : undefined,
-          source: isPureChat ? "gemini" : chosen ? "firestore" : sectionItems.length > 0 ? "sections_data" : marketPrices.length > 0 ? "market_prices" : "gemini",
+          source: isPureChat ? "gemini" : chosen ? "firestore" : sectionItems.length > 0 ? "sections_data" : marketPrices.length > 0 ? "market_prices" : communityContext ? "community" : "gemini",
         });
       }
     }
@@ -358,14 +403,14 @@ export default {
       if (p && typeof p.price === "number") reply += `، سعر ${p.name}: ${p.price} جنيه${p.unit ? ` لل${p.unit}` : ""}`;
       if (first.address) reply += `، العنوان: ${first.address}`;
       if (first.phone) reply += `، الهاتف: ${first.phone}`;
-      return jsonRes({ reply_ar: `${reply}.`, lat: hasCoords(first) ? first.lat : null, lng: hasCoords(first) ? first.lng : null, places: publicMatched, market_prices: marketPrices, section_items: sectionItems, best_index: 0, source: "firestore" });
+      return jsonRes({ reply_ar: `${reply}.`, is_chat: false, lat: hasCoords(first) ? first.lat : null, lng: hasCoords(first) ? first.lng : null, places: publicMatched, market_prices: marketPrices, section_items: sectionItems, best_index: 0, source: "firestore" });
     }
     if (sectionItems.length > 0) {
       const firstSec = sectionItems.find((x) => hasCoords(x)) || null;
-      return jsonRes({ reply_ar: `المسجل حالياً في التطبيق: ${sectionItems.slice(0, 2).map((s) => `${s.section_label}: ${s.title}${s.address ? ` (${s.address})` : ""}`).join("، ")}.`, lat: firstSec ? firstSec.lat : null, lng: firstSec ? firstSec.lng : null, places: [], market_prices: marketPrices, section_items: sectionItems, source: "sections_data" });
+      return jsonRes({ reply_ar: `المسجل حالياً في التطبيق: ${sectionItems.slice(0, 2).map((s) => `${s.section_label}: ${s.title}${s.address ? ` (${s.address})` : ""}`).join("، ")}.`, is_chat: false, lat: firstSec ? firstSec.lat : null, lng: firstSec ? firstSec.lng : null, places: [], market_prices: marketPrices, section_items: sectionItems, source: "sections_data" });
     }
-    if (marketPrices.length > 0) return jsonRes({ reply_ar: `حسب بورصة الأسعار المسجلة حالياً: ${marketPrices.slice(0, 3).map((m) => `${m.item}: ${m.price}`).join("، ")}.`, lat: null, lng: null, places: [], market_prices: marketPrices, section_items: sectionItems, source: "market_prices" });
-    return jsonRes({ reply_ar: "حصل تأخير مؤقت في الرد، جرّب تسأل تاني كمان ثانية.", lat: null, lng: null, places: [] });
+    if (marketPrices.length > 0) return jsonRes({ reply_ar: `حسب بورصة الأسعار المسجلة حالياً: ${marketPrices.slice(0, 3).map((m) => `${m.item}: ${m.price}`).join("، ")}.`, is_chat: false, lat: null, lng: null, places: [], market_prices: marketPrices, section_items: sectionItems, source: "market_prices" });
+    return jsonRes({ reply_ar: "حصل تأخير مؤقت في الرد، جرّب تسأل تاني كمان ثانية.", is_chat: true, lat: null, lng: null, places: [] });
   },
 };
 
@@ -1308,12 +1353,28 @@ function stemAr(tok) {
   else if (s.length > 4 && (s.startsWith("و") || s.startsWith("ب") || s.startsWith("ل"))) s = s.slice(1);
   return s;
 }
+function extractSearchTokens(query, stopWords) {
+  return normalizeAr(query)
+    .split(" ")
+    .filter((t) => (t.length >= 3 || SHORT_VALID_TOKENS.has(t)) && !stopWords.has(t));
+}
+function tokenMatchesWords(words, tok) {
+  const stem = stemAr(tok);
+  for (const w of words) {
+    if (w === tok) return true;
+    const wStem = stemAr(w);
+    if (stem.length >= 3 && wStem === stem) return true;
+    if (tok.length >= 4 && (w.startsWith(tok) || (stem.length >= 4 && wStem.startsWith(stem)))) return true;
+  }
+  return false;
+}
 function scoreTextItems(items, query, stopWords, textFn, limit, requireHit) {
   if (!Array.isArray(items) || items.length === 0) return [];
-  const tokens = normalizeAr(query).split(" ").filter((t) => t.length >= 2 && !stopWords.has(t));
+  const tokens = extractSearchTokens(query, stopWords);
+  if (tokens.length === 0) return requireHit ? [] : items.slice(0, limit);
   const scored = items.map((entry) => {
-    const hay = normalizeAr(textFn(entry)); let score = 0;
-    for (const tok of tokens) { const stem = stemAr(tok); if (hay.includes(tok) || (stem.length >= 3 && hay.includes(stem))) score += 10; }
+    const words = normalizeAr(textFn(entry)).split(" ").filter(Boolean); let score = 0;
+    for (const tok of tokens) { if (tokenMatchesWords(words, tok)) score += 10; }
     return { entry, score };
   });
   const hits = scored.filter((x) => x.score > 0).sort((a, b) => b.score - a.score).map((x) => x.entry);
@@ -1321,19 +1382,23 @@ function scoreTextItems(items, query, stopWords, textFn, limit, requireHit) {
 }
 function rankServices(services, query, intents, cfg) {
   if (!Array.isArray(services) || services.length === 0) return [];
-  const stopWords = getStopWords(cfg), tokens = normalizeAr(query).split(" ").filter((t) => t.length >= 2 && !stopWords.has(t));
+  const stopWords = getStopWords(cfg), tokens = extractSearchTokens(query, stopWords);
   const noFilterText = tokens.length === 0 && !intents.category;
   return services.map((item) => {
-    const normName = normalizeAr(item.name), normAddr = normalizeAr(item.address), normDesc = normalizeAr(item.description), normKw = normalizeAr(item.keywords.join(" "));
+    const wName = normalizeAr(item.name).split(" ").filter(Boolean);
+    const wAddr = normalizeAr(item.address).split(" ").filter(Boolean);
+    const wDesc = normalizeAr(item.description).split(" ").filter(Boolean);
+    const wKw = normalizeAr(item.keywords.join(" ")).split(" ").filter(Boolean);
     let score = 0; const matchedProducts = [];
     for (const tok of tokens) {
-      const stem = tok.length > 3 && tok.startsWith("ال") ? tok.slice(2) : tok;
-      const hit = (txt) => txt.includes(tok) || (stem.length >= 3 && txt.includes(stem));
-      if (hit(normName)) score += 14; if (hit(normKw)) score += 10; if (hit(normDesc)) score += 8; if (hit(normAddr)) score += 5;
+      if (tokenMatchesWords(wName, tok)) score += 14;
+      if (tokenMatchesWords(wKw, tok)) score += 10;
+      if (tokenMatchesWords(wDesc, tok)) score += 8;
+      if (tokenMatchesWords(wAddr, tok)) score += 5;
     }
     for (const prod of item.products) {
-      const np = normalizeAr(prod.name);
-      if (tokens.some((tok) => np.includes(tok) || (tok.length > 3 && tok.startsWith("ال") && tok.slice(2).length >= 3 && np.includes(tok.slice(2))))) { score += prod.available ? 16 : 6; matchedProducts.push(prod); }
+      const wProd = normalizeAr(prod.name).split(" ").filter(Boolean);
+      if (tokens.some((tok) => tokenMatchesWords(wProd, tok))) { score += prod.available ? 16 : 6; matchedProducts.push(prod); }
     }
     if (intents.category && item.category === intents.category) score += tokens.length === 0 ? 10 : 6;
     if (score > 0 || noFilterText) {
@@ -1342,13 +1407,13 @@ function rankServices(services, query, intents, cfg) {
       if (intents.wantsVerified && item.verified === true) score += 8;
       if (score > 0 && intents.wantsPrice && item.products.length > 0) score += 4;
     }
-    if (score > 0 && item.verified) score += 3;
+    if (score >= 6 && item.verified) score += 3;
     return { item, score, matchedProducts };
   }).filter((e) => e.score >= 6).sort((a, b) => b.score - a.score).slice(0, 8)
     .map(({ item, matchedProducts }) => ({ ...item, matchedProducts: matchedProducts.length > 0 ? matchedProducts.slice(0, 12) : item.products.slice(0, 12) }));
 }
-async function replyWithGemini(env, query, history, candidates, intents, totalCount, marketPrices, sectionItems, cfg) {
-  const hasPlaces = candidates.length > 0, hasPrices = marketPrices.length > 0, hasSec = sectionItems.length > 0;
+async function replyWithGemini(env, query, history, candidates, intents, totalCount, marketPrices, sectionItems, cfg, communityContext = "") {
+  const hasPlaces = candidates.length > 0, hasPrices = marketPrices.length > 0, hasSec = sectionItems.length > 0, hasComm = Boolean(communityContext);
   const compact = hasPlaces ? candidates.map((c, idx) => ({
     index: idx, name: c.name, verified: c.verified ? "موثق من الإدارة" : "غير موثق", category: c.category, address: c.address, phone: c.phone, hours: c.hours || "غير محدد",
     status: c.isOpen === true ? "مفتوح الآن" : c.isOpen === false ? "مغلق حالياً" : "غير محدد",
@@ -1360,23 +1425,24 @@ async function replyWithGemini(env, query, history, candidates, intents, totalCo
   const appSectionsLine = `أقسام الدليل المتاحة في التطبيق: ${svcLabels.join("، ")}. وأقسام وخدمات إضافية: ${[...customLabels, "بورصة وأسعار اليوم", "مواقيت الصلاة", "أرقام الطوارئ الفورية"].join("، ")}.`;
   const hint = cfg?.assistantSystemHint ? ` ${cfg.assistantSystemHint}` : "";
   const who = `أنت المساعد الذكي والصوتي لتطبيق ${cfg?.appName || "شبرامنت لايف"} (${cfg?.cityName || "شبرامنت، أبو النمرس، الجيزة"}). أجب باللهجة المصرية الودودة والمهذبة في 1 إلى 4 جمل واضحة بدون إيموجي أو ماركداون. اكتب جميع الأسعار وأرقام الهواتف بالأرقام الإنجليزية العادية فقط (مثل: 1.5 جنيه، 011...) ويُمنع تماماً كتابة أي رقم أو سعر أو رقم هاتف بالحروف. راعِ سياق المحادثة السابق عند الإجابة عن أي سؤال متابعة.`;
-  const chatRule = "مهم جداً: أنت أيضاً رفيق دردشة ذكي! إذا كان كلام المستخدم دردشة عادية، تحية، سؤال معلومات عامة (مثل أسئلة عن شبرامنت أو مصر أو أي بلد أو مدينة أو تاريخ أو ثقافة أو نصيحة أو متابعة لسؤال عام سابق)، أو سؤالاً عن أقسام التطبيق ومميزاته: أجب عليه بشكل طبيعي ومفيد من معرفتك العامة ومن قائمة أقسام التطبيق، واجعل is_chat: true، ولا تقل أبداً إن النشاط غير مسجل في الدليل.";
-  const localRule = hasPlaces || hasPrices || hasSec
-    ? "أما إذا كان المستخدم يبحث عن نشاط أو محل أو خدمة أو منتج أو سعر أو بلاغ أو تنبيه أو تبرع بالدم داخل شبرامنت: فاعتمد حصرياً على البيانات المرفقة ولا تخترع أي محل أو سعر أو رقم هاتف أو عنوان أو بلاغ أو حالة توثيق. اذكر إن كان النشاط موثقاً من الإدارة إذا كانت القيمة 'موثق من الإدارة' فقط، واجعل is_chat: false. " +
+  const chatRule = "مهم جداً: أنت أيضاً رفيق دردشة ومساعد ذكاء اصطناعي عام! إذا كان كلام المستخدم دردشة عادية، تحية، سؤال معلومات عامة (مثل أسئلة عن الجيزة أو شبرامنت أو مصر أو أي بلد أو مدينة أو تاريخ أو ثقافة أو نصيحة أو متابعة لسؤال عام سابق)، أو طلباً خاصاً موجهاً لك (مثل: اكتبلي بوست، صغلي رسالة، احسبلي، لخّصلي، ترجملي، اشرحلي، ساعدني بفكرة)، أو سؤالاً عن أقسام التطبيق ومميزاته: تجاهل أي نتائج بحث مرفقة تماماً (سواء من الدليل أو أقسام المجتمع)، وأجب عليه بشكل طبيعي ومفيد من معرفتك، واجعل is_chat: true وbest_index: -1، ولا تقل أبداً إن النشاط غير مسجل في الدليل.";
+  const localRule = hasPlaces || hasPrices || hasSec || hasComm
+    ? "أما إذا كان المستخدم يبحث فعلياً عن نشاط أو محل أو خدمة أو منتج أو سعر أو بلاغ أو تنبيه أو تبرع بالدم أو خدمة في أقسام المجتمع (مثل كابتن دليفري أو سوق مستعمل أو وظائف) داخل شبرامنت: فاعتمد حصرياً على البيانات المرفقة ولا تخترع أي محل أو سعر أو رقم هاتف أو عنوان أو بلاغ أو حالة توثيق. اذكر إن كان النشاط موثقاً من الإدارة إذا كانت القيمة 'موثق من الإدارة' فقط، واجعل is_chat: false. " +
       (intents.wantsReports ? "إذا كان يسأل عن البلاغات أو المشاكل بالبلد، اذكر البلاغات المعتمدة المرفقة بوضوح (النوع والعنوان والمكان وحالته ورد الإدارة إن وجد). " : "") +
       (intents.wantsAlerts ? "إذا كان يسأل عن التنبيهات أو الإعلانات، اذكر التنبيهات المرفقة بوضوح. " : "") +
       (intents.wantsBlood ? "إذا كان يسأل عن التبرع بالدم، اذكر الفصيلة والمكان والرقم من النداءات المرفقة بوضوح. " : "") +
       (intents.wantsPrice ? "إذا كان يسأل عن الأسعار، قارن الأسعار المذكورة بوضوح واذكر أرخص خيار متاح أو سعر البورصة المسجل. " : "") +
       (intents.wantsOpen ? "أبرز المحلات المفتوحة أولاً. " : "") + (intents.wantsDelivery ? "اذكر إن كان التوصيل متاحاً أم لا حسب البيانات فقط. " : "")
     : `أما فقط إذا كان المستخدم يبحث تحديداً عن محل أو عيادة أو صيدلية أو صنايعي أو منتج أو سعر محدد في شبرامنت (أو عن بلاغ/تنبيه/تبرع بالدم) ولم توجد بيانات مطابقة مرفقة: فوضّح بلطف أنه غير مسجل حالياً (إجمالي الأنشطة المعتمدة حالياً ${totalCount}) واقترح تسجيل الدخول بجوجل لإضافته أو استخدام زر البلاغات، ولا تخترع أبداً أي محل أو رقم هاتف أو سعر، واجعل is_chat: false.`;
-  const sys = `${who} ${chatRule} ${localRule}${hint} أرجع JSON فقط بهذا الشكل: {"reply_ar":"النص","best_index":0,"is_chat":false}`;
+  const sys = `${who} ${chatRule} ${localRule}${hint} أرجع JSON فقط بهذا الشكل: {"reply_ar":"النص","best_index":-1,"is_chat":true} (اجعل is_chat: false وbest_index برقم النتيجة فقط عند البحث الفعلي عن محل أو خدمة أو سعر أو بلاغ).`;
   const histText = history.map((m) => `${m.role}: ${m.text}`).join("\n");
   const userPrompt = `${appSectionsLine}\n` +
     (histText ? `سياق المحادثة السابق:\n${histText}\n\n` : "") + `سؤال المستخدم: ${query}` +
     (hasPlaces ? `\nنتائج دليل الأنشطة: ${JSON.stringify(compact)}` : "") +
     (hasPrices ? `\nأسعار بورصة اليوم المسجلة: ${JSON.stringify(marketPrices)}` : "") +
-    (hasSec ? `\nالبلاغات المعتمدة والتنبيهات ونداءات الدم وأقسام التطبيق المسجلة: ${JSON.stringify(sectionItems)}` : "");
-  const temp = hasPlaces || hasPrices || hasSec ? 0.25 : 0.45;
+    (hasSec ? `\nالبلاغات المعتمدة والتنبيهات ونداءات الدم وأقسام التطبيق المسجلة: ${JSON.stringify(sectionItems)}` : "") +
+    (hasComm ? `\nنتائج اختيارية من أقسام المجتمع الـ 8 والجروب العام (تجاهلها تماماً إن كانت الرسالة دردشة أو سؤالاً عاماً): ${communityContext}` : "");
+  const temp = hasPlaces || hasPrices || hasSec || hasComm ? 0.25 : 0.45;
   const raw = await callGemini(env, sys, userPrompt, temp, 2048, cfg), parsed = parseJsonSafe(raw);
   if (parsed?.reply_ar && typeof parsed.reply_ar === "string") {
     const isChat = Boolean(parsed.is_chat);
