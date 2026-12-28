@@ -266,9 +266,13 @@ export default {
     const hasAiKey = Boolean(getAiKey(env)), fbKey = getFbKey(env);
     const requireAuthPublic = Boolean(fbKey) && String(env.REQUIRE_AUTH || "false").toLowerCase() === "true";
     if (request.method === "GET") {
-      if (url.searchParams.get("test") === "diag") return handleDiag(env, fbKey, requireAuthPublic);
+      if (url.searchParams.get("test") === "diag") {
+        const diagAuth = await requireAdmin(env, getBearer(request), "config");
+        if (diagAuth.errorResponse) return diagAuth.errorResponse;
+        return handleDiag(env, fbKey, requireAuthPublic);
+      }
       const { cfg } = await loadAppConfig(env, "", false), ai = getAiModelInfo(env, cfg), imgProvider = getImageProvider(env);
-      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: WORKER_MODE, worker_build: WORKER_BUILD, has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: true, image_provider: imgProvider, imgbb_configured: Boolean(getImgbbKey(env)), auth_enforced_public: requireAuthPublic });
+      return jsonRes({ status: "ok", service: "shabramant-assistant", mode: WORKER_MODE, worker_build: WORKER_BUILD, has_ai_key: hasAiKey, has_ai_model: Boolean(ai.model), ai_model: ai.model, has_firebase_web_api_key: Boolean(fbKey), has_image_storage: true, image_provider: imgProvider, imgbb_configured: Boolean(getImgbbKey(env)), auth_enforced_public: requireAuthPublic, karam_ai_enabled: true });
     }
     if (request.method !== "POST") return jsonRes({ reply_ar: "الطريقة غير مدعومة.", lat: null, lng: null, places: [] }, 405);
     const idToken = getBearer(request);
@@ -304,6 +308,7 @@ export default {
       if (!idToken) return jsonRes({ reply_ar: "يلزم تسجيل الدخول أولاً.", lat: null, lng: null, places: [] }, 401);
       if (!(await verifyFirebaseToken(fbKey, idToken))) return jsonRes({ reply_ar: "الجلسة غير صالحة، أعد فتح التطبيق.", lat: null, lng: null, places: [] }, 401);
     }
+    if (action === "karam_ai_chat") return handleKaramAiChat(body, env, cfg);
     if (action === "get_app_config") return jsonRes({ ok: true, config: toPublicConfig(cfg) });
     if (MARKET_PUBLIC_ACTIONS.has(action)) return handleMarketPricesAction(action, body, env, idToken, cfg);
     if (action === "list_items") return handleSectionAction(action, body, env, idToken, cfg);
@@ -617,8 +622,60 @@ async function loadAppConfig(env, idToken, bypassCache) {
     return { cfg, exists: true, status: res.status, error: "" };
   } catch (err) { return { cfg: defaultConfig(), exists: false, status: "exception", error: String(err) }; }
 }
+async function handleKaramAiChat(body, env, cfg) {
+  const aiKey = getAiKey(env);
+  const aiInfo = getAiModelInfo(env, cfg);
+  if (!aiKey || !aiInfo.model) {
+    return jsonRes({ ok: false, error: "AI key or model not configured" }, 503);
+  }
+  const prompt = sanitizeText(body?.prompt || body?.query || "", 4000);
+  const mode = sanitizeText(body?.mode || "general", 32);
+  const imgB64 = typeof body?.imageBase64 === "string" ? body.imageBase64.trim() : "";
+  const imgMime = typeof body?.imageMime === "string" && body.imageMime.startsWith("image/") ? body.imageMime : "image/jpeg";
+  if (!prompt && !imgB64) {
+    return jsonRes({ ok: false, error: "يرجى إدخال سؤال أو إرفاق صورة." }, 400);
+  }
+  if (imgB64.length > 4 * 1024 * 1024) {
+    return jsonRes({ ok: false, error: "حجم الصورة كبير جداً (الحد الأقصى 3MB)." }, 413);
+  }
+  const sysText = sanitizeText(body?.system_instruction || "", 1200) ||
+    "أنت كرم AI، المساعد الذكي المتكامل داخل تطبيق شبرامنت لايف للطلاب وأصحاب الأنشطة. أجب بالعربية بوضوح واختصار مفيد.";
+  const contents = [];
+  if (Array.isArray(body?.history)) {
+    for (const h of body.history.slice(-8)) {
+      const txt = sanitizeText(h?.text || "", 1500);
+      if (!txt) continue;
+      contents.push({ role: h?.role === "model" ? "model" : "user", parts: [{ text: txt }] });
+    }
+  }
+  const userParts = [{ text: prompt || "حلّل هذه الصورة واشرح محتواها." }];
+  if (imgB64) userParts.push({ inlineData: { mimeType: imgMime, data: imgB64 } });
+  contents.push({ role: "user", parts: userParts });
+
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiInfo.model)}:generateContent?key=${encodeURIComponent(aiKey)}`;
+    const r = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: sysText }] },
+        contents,
+        generationConfig: { temperature: 0.65, maxOutputTokens: 1600 },
+      }),
+    });
+    const d = await r.json().catch(() => ({}));
+    const reply = (d?.candidates?.[0]?.content?.parts || []).map((p) => p?.text || "").join("").trim();
+    if (!r.ok || !reply) {
+      return jsonRes({ ok: false, error: d?.error?.message || "تعذر توليد الرد من النموذج." }, 502);
+    }
+    return jsonRes({ ok: true, mode, model: aiInfo.model, reply });
+  } catch {
+    return jsonRes({ ok: false, error: "حدث خطأ أثناء الاتصال بمحرك كرم AI." }, 502);
+  }
+}
+
 async function handleConfigAction(action, body, env, idToken) {
-  const reqPerm = action === "admin_get_config" ? null : "config";
+  const reqPerm = "config";
   const auth = await requireAdmin(env, idToken, reqPerm);
   if (auth.errorResponse) return auth.errorResponse;
   const cur = await loadAppConfig(env, auth.idToken, true);
