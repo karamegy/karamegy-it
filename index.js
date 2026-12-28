@@ -622,49 +622,67 @@ async function loadAppConfig(env, idToken, bypassCache) {
     return { cfg, exists: true, status: res.status, error: "" };
   } catch (err) { return { cfg: defaultConfig(), exists: false, status: "exception", error: String(err) }; }
 }
+const KARAM_AI_MODE_PROMPTS = {
+  student: "أنت كرم AI (Karam AI)، المساعد الذكي المتكامل داخل تطبيق شبرامنت لايف في وضع الطلاب. اشرح الدروس ببساطة وخطوة بخطوة، وقدّم ملخصات وأمثلة عملية وأسئلة مراجعة تساعد طلاب المدارس والجامعات بلغة عربية واضحة.",
+  business: "أنت كرم AI (Karam AI)، المساعد الذكي داخل تطبيق شبرامنت لايف في وضع أصحاب الأنشطة التجارية. ساعد أصحاب المحلات والعيادات والخدمات بكتابة إعلانات جذابة وأفكار عروض وتسعير وردود احترافية على العملاء بالعربية.",
+  code: "أنت كرم AI (Karam AI)، المساعد الذكي داخل تطبيق شبرامنت لايف في وضع البرمجة والتقنية. اكتب أكواداً دقيقة ومشروحة بوضوح وساعد في اكتشاف الأخطاء وحلها.",
+  general: "أنت كرم AI (Karam AI)، المساعد الذكي المتكامل داخل تطبيق شبرامنت لايف. أجب بلغة عربية واضحة ومنظمة ومباشرة دون إطالة مملة.",
+};
+
 async function handleKaramAiChat(body, env, cfg) {
   const aiKey = getAiKey(env);
   const aiInfo = getAiModelInfo(env, cfg);
   if (!aiKey || !aiInfo.model) {
     return jsonRes({ ok: false, error: "AI key or model not configured" }, 503);
   }
-  const prompt = sanitizeText(body?.prompt || body?.query || "", 4000);
-  const mode = sanitizeText(body?.mode || "general", 32);
+  const prompt = sanitizeText(body?.prompt || body?.query || "", 2000);
+  const rawMode = sanitizeText(body?.mode || "general", 32).toLowerCase();
+  const mode = hasOwn(KARAM_AI_MODE_PROMPTS, rawMode) ? rawMode : "general";
   const imgB64 = typeof body?.imageBase64 === "string" ? body.imageBase64.trim() : "";
-  const imgMime = typeof body?.imageMime === "string" && body.imageMime.startsWith("image/") ? body.imageMime : "image/jpeg";
+  const imgMime = typeof body?.imageMime === "string" && /^image\/(jpeg|png|webp)$/.test(body.imageMime) ? body.imageMime : "image/jpeg";
   if (!prompt && !imgB64) {
     return jsonRes({ ok: false, error: "يرجى إدخال سؤال أو إرفاق صورة." }, 400);
   }
-  if (imgB64.length > 4 * 1024 * 1024) {
-    return jsonRes({ ok: false, error: "حجم الصورة كبير جداً (الحد الأقصى 3MB)." }, 413);
+  if (imgB64.length > 2.5 * 1024 * 1024) {
+    return jsonRes({ ok: false, error: "حجم الصورة كبير جداً (الحد الأقصى 2MB)." }, 413);
   }
-  const sysText = sanitizeText(body?.system_instruction || "", 1200) ||
-    "أنت كرم AI، المساعد الذكي المتكامل داخل تطبيق شبرامنت لايف للطلاب وأصحاب الأنشطة. أجب بالعربية بوضوح واختصار مفيد.";
+  // نظام تعليمات محدد من الخادم فقط لمنع استغلال البروكسي بأوامر نظام مخصصة
+  const sysText = KARAM_AI_MODE_PROMPTS[mode];
   const contents = [];
+  let lastRole = "";
   if (Array.isArray(body?.history)) {
-    for (const h of body.history.slice(-8)) {
-      const txt = sanitizeText(h?.text || "", 1500);
+    for (const h of body.history.slice(-6)) {
+      const txt = sanitizeText(h?.text || "", 800);
       if (!txt) continue;
-      contents.push({ role: h?.role === "model" ? "model" : "user", parts: [{ text: txt }] });
+      const role = h?.role === "model" ? "model" : "user";
+      if (role === lastRole) continue;
+      contents.push({ role, parts: [{ text: txt }] });
+      lastRole = role;
     }
+  }
+  if (lastRole === "user") {
+    contents.push({ role: "model", parts: [{ text: "حسناً." }] });
   }
   const userParts = [{ text: prompt || "حلّل هذه الصورة واشرح محتواها." }];
   if (imgB64) userParts.push({ inlineData: { mimeType: imgMime, data: imgB64 } });
   contents.push({ role: "user", parts: userParts });
 
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiInfo.model)}:generateContent?key=${encodeURIComponent(aiKey)}`;
-    const r = await fetch(endpoint, {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiInfo.model)}:generateContent`;
+    const r = await fetchWithTimeout(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": aiKey },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: sysText }] },
         contents,
-        generationConfig: { temperature: 0.65, maxOutputTokens: 1600 },
+        generationConfig: { temperature: 0.65, maxOutputTokens: 1200 },
       }),
-    });
+    }, 25000);
     const d = await r.json().catch(() => ({}));
-    const reply = (d?.candidates?.[0]?.content?.parts || []).map((p) => p?.text || "").join("").trim();
+    const parts = d?.candidates?.[0]?.content?.parts;
+    const reply = Array.isArray(parts)
+      ? parts.filter((p) => p && typeof p.text === "string" && !p.thought).map((p) => p.text).join("").trim()
+      : "";
     if (!r.ok || !reply) {
       return jsonRes({ ok: false, error: d?.error?.message || "تعذر توليد الرد من النموذج." }, 502);
     }
